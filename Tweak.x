@@ -309,8 +309,21 @@ static void CCTriangle(CGContextRef c, CGPoint a, CGPoint tip, CGPoint b, CGFloa
     CGContextFillPath(c);
 }
 
+// The player symbols of iOS 13 itself, taken from its firmware by OldWallpaper15.
+// Without that package the drawings below are used.
+static UIImage *CC13Glyph(NSString *name, CGFloat width, CGFloat height) {
+    NSString *path = [NSString stringWithFormat:@"/var/jb/Library/OldWallpaper15/Player/%@.png", name];
+    CGImageRef file = [UIImage imageWithContentsOfFile:path].CGImage;
+    if (!file) return nil;
+    CGFloat pixels = width > 0 ? CGImageGetWidth(file) / width : CGImageGetHeight(file) / height;
+    return [[UIImage imageWithCGImage:file scale:pixels orientation:UIImageOrientationUp]
+        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
 // Centred on the button: the triangle sits 0.9 pt to the right, as in iOS 12.
 static UIImage *CCPlayImage(void) {
+    UIImage *system = CC13Glyph(@"play.fill", 0, 34);
+    if (system) return system;
     return CCIcon(34, 35, ^(CGContextRef c) {
         CCTriangle(c, CGPointMake(3.45, 0.2), CGPointMake(33.85, 17.5), CGPointMake(3.45, 34.8), 1.5);
     });
@@ -318,6 +331,8 @@ static UIImage *CCPlayImage(void) {
 
 // Proportions from an iOS 11 screenshot of the same player with music playing.
 static UIImage *CCPauseImage(void) {
+    UIImage *system = CC13Glyph(@"pause.fill", 0, 33);
+    if (system) return system;
     return CCIcon(25.7, 33, ^(CGContextRef c) {
         [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, 11, 33) cornerRadius:1.8] fill];
         [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(14.7, 0, 11, 33) cornerRadius:1.8] fill];
@@ -325,6 +340,8 @@ static UIImage *CCPauseImage(void) {
 }
 
 static UIImage *CCSkipImage(bool forward) {
+    UIImage *system = CC13Glyph(forward ? @"forward.fill" : @"backward.fill", 34, 0);
+    if (system) return system;
     return CCIcon(29.9, 18.9, ^(CGContextRef c) {
         if (forward) {
             CGContextTranslateCTM(c, 29.9, 0);
@@ -347,6 +364,8 @@ static UIImage *CCSkipImage(bool forward) {
 
 // Three rings and a triangle; the image centre is the centre of the round button.
 static UIImage *CCAirPlayImage(void) {
+    UIImage *system = CC13Glyph(@"airplayaudio", 21, 0);
+    if (system) return system;
     return CCIcon(20, 20, ^(CGContextRef c) {
         CGFloat radii[3] = {2.84, 5.58, 8.27};
         CGFloat ends[3] = {38, 45, 47};
@@ -362,6 +381,8 @@ static UIImage *CCAirPlayImage(void) {
 }
 
 static UIImage *CCSpeakerImage(bool waves) {
+    UIImage *system = waves ? CC13Glyph(@"speaker.2.fill", 0, 14.5) : CC13Glyph(@"speaker.1.fill", 0, 13);
+    if (system) return system;
     return CCIcon(waves ? 14.5 : 6.3, 13, ^(CGContextRef c) {
         UIBezierPath *body = [UIBezierPath bezierPath];
         [body moveToPoint:CGPointMake(0, 4.85)];
@@ -814,7 +835,7 @@ static void CCQueryPlaying(void) {
     });
 }
 
-// Draws the iOS 12 icon over a transport button. Returns false for buttons that
+// Draws the old icon over a transport button. Returns false for buttons that
 // show something else (skip 15 seconds, stop), which keep the system icon.
 static bool CCGlyph(UIView *button, NSUInteger position) {
     static char key;
