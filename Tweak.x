@@ -1509,6 +1509,43 @@ static void CCPress(UIView *button, bool down) {
     } completion:nil];
 }
 
+// With nothing to play, a tap on the iOS 17 transport buttons leads to a screen that cannot be
+// seen under the old card and takes every touch. This control takes the tap instead: Play is sent
+// straight to the media server, as the remote of iOS 13 does, the skip buttons do nothing.
+@interface CC13IdleButton : UIControl
+@property (nonatomic, weak) UIView *target;
+@property (nonatomic) bool plays;
+@end
+
+@implementation CC13IdleButton
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    [self addTarget:self action:@selector(down) forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
+    [self addTarget:self action:@selector(up) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
+        UIControlEventTouchDragExit | UIControlEventTouchCancel];
+    [self addTarget:self action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+    return self;
+}
+// Never found by the ordinary search: the transport view hands it out itself.
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event { return nil; }
+- (void)down { if (self.plays && self.target) CCPress(self.target, true); }
+- (void)up { if (self.plays && self.target) CCPress(self.target, false); }
+- (void)fire {
+    if (!self.plays) return;
+    static unsigned char (*send)(int, CFDictionaryRef);
+    if (!send) {
+        void *remote = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
+        if (remote) send = (unsigned char (*)(int, CFDictionaryRef))dlsym(remote, "MRMediaRemoteSendCommand");
+    }
+    if (send) send(0, NULL);   // kMRPlay
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        CCQueryPlaying();
+    });
+}
+@end
+
+static char CCIdleKey;
+
 %group Player
 %hook MRUControlCenterViewController
 // The iOS 12 card is much shorter than the iOS 17 one.
@@ -1575,6 +1612,33 @@ static void CCPress(UIView *button, bool down) {
 }
 // Moved buttons must be tappable where they are drawn.
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.userInteractionEnabled && !self.hidden && CCAncestor(self, @"MRUControlCenterView") && CCIsIdle(self)) {
+        NSArray *buttons = @[[self leftButton] ?: self, [self centerButton] ?: self, [self rightButton] ?: self];
+        for (NSUInteger i = 0; i < 3; i++) {
+            UIView *button = buttons[i];
+            if (button == self || button.hidden || button.superview == nil) continue;
+            NSNumber *dx = objc_getAssociatedObject(button, &CCShiftKey);
+            CGRect area = [self convertRect:button.frame fromView:button.superview];
+            area = CGRectOffset(area, dx.doubleValue, 0);
+            if (!CGRectContainsPoint(area, point)) continue;
+            // One control per button, so a second finger cannot take over a tap in progress.
+            NSMutableDictionary *idle = objc_getAssociatedObject(self, &CCIdleKey);
+            if (!idle) {
+                idle = [NSMutableDictionary dictionary];
+                objc_setAssociatedObject(self, &CCIdleKey, idle, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            CC13IdleButton *cover = idle[@(i)];
+            if (!cover) {
+                cover = [[CC13IdleButton alloc] initWithFrame:area];
+                idle[@(i)] = cover;
+            }
+            cover.frame = area;
+            cover.target = button;
+            cover.plays = i == 1;
+            if (cover.superview != self) [self addSubview:cover];
+            return cover;
+        }
+    }
     if (self.userInteractionEnabled && !self.hidden) {
         for (UIView *button in @[[self leftButton] ?: self, [self centerButton] ?: self, [self rightButton] ?: self]) {
             NSNumber *dx = objc_getAssociatedObject(button, &CCShiftKey);
