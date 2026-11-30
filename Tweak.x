@@ -1901,7 +1901,6 @@ static __weak CC13Menu *CCMenuShown;
     [menu build];
     [host addSubview:menu];
     CCMenuShown = menu;
-    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
     [menu present];
 }
 
@@ -2124,22 +2123,18 @@ static void CCDismissMenu(void) {
     _moon = [[CC12Moon alloc] initWithFrame:CGRectZero];
     [self addSubview:_moon];
     [self addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
-    // Long enough that an ordinary tap never opens the menu.
+    // Only a fallback: the system's own press, with its swelling tile and its tap
+    // of the Taptic Engine, normally opens the menu first.
     UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(held:)];
-    hold.minimumPressDuration = 0.35;
-    hold.delegate = self;
+    hold.minimumPressDuration = 0.8;
     [self addGestureRecognizer:hold];
     return self;
 }
 
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
-    NSString *name = NSStringFromClass([other class]);
-    return [other isKindOfClass:[UILongPressGestureRecognizer class]] || [name containsString:@"Press"] ||
-           [name containsString:@"Force"];
-}
-
 - (void)held:(UILongPressGestureRecognizer *)hold {
-    if (hold.state == UIGestureRecognizerStateBegan) [CC13Menu showFrom:self activity:self.activity];
+    if (hold.state != UIGestureRecognizerStateBegan || CCMenuShown) return;
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    [CC13Menu showFrom:self activity:self.activity];
 }
 
 - (void)layoutSubviews {
@@ -2177,6 +2172,8 @@ static void CCDismissMenu(void) {
 }
 
 - (void)tapped {
+    // Lifting the finger that has just opened the menu is not a tap.
+    if (CCMenuShown) return;
     // On: every request for silence ends, a timed one included. Off: a plain
     // "until I turn it off", as the iOS 13 button does.
     bool on = self.active.boolValue || CCDNDOn();
@@ -2397,11 +2394,15 @@ static bool CCFocusIsSmall(CCUIContentModuleContainerViewController *module) {
 
 %group Modules
 %hook CCUIContentModuleContainerViewController
-- (BOOL)clickPresentationInteractionShouldBegin:(id)interaction {
-    return CCFocusIsSmall(self) ? NO : %orig;
-}
+// The press itself stays the system's; only what it opens is replaced.
 - (BOOL)clickPresentationInteractionShouldPresent:(id)interaction {
-    return CCFocusIsSmall(self) ? NO : %orig;
+    if (!CCFocusIsSmall(self)) return %orig;
+    for (UIView *view in [self moduleContentView].subviews) {
+        if (![view isKindOfClass:[CC12FocusTile class]]) continue;
+        [CC13Menu showFrom:view activity:((CC12FocusTile *)view).activity];
+        return NO;
+    }
+    return %orig;
 }
 - (void)expandModule {
     if (CCFocusIsSmall(self)) return;
