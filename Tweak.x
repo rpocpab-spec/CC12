@@ -1486,9 +1486,10 @@ static void CCRefresh(UIView *view) {
     });
 }
 
-// As -[MediaControlsTransportButton setHighlighted:] of iOS 13.4.1: the glyph shrinks to 0.8
-// in 0.2 s and comes back in 0.47 s, both with "allow user interaction".
-static void CCPress(UIView *button, bool down) {
+// The same press as on the lock screen player of OldWallpaper13, after
+// -[MediaControlsTransportButton setHighlighted:] of iOS 13.4.1: the glyph shrinks to 0.8 in 0.2 s
+// and comes back in 0.47 s, both with "allow user interaction"; it darkens under the finger.
+static NSArray<UIView *> *CCGlyphs(UIView *button) {
     NSMutableArray *glyphs = [NSMutableArray array];
     UIView *own = objc_getAssociatedObject(button, &CCIconKey);
     if (own && !own.hidden) [glyphs addObject:own];
@@ -1497,6 +1498,12 @@ static void CCPress(UIView *button, bool down) {
         id package = CCIvar(button, "_packageView");
         if ([package isKindOfClass:[UIView class]]) [glyphs addObject:package];
     }
+    return glyphs;
+}
+
+static void CCPress(UIView *button, bool down) {
+    NSArray<UIView *> *glyphs = CCGlyphs(button);
+    button.alpha = down ? 0.5 : 1.0;
     [UIView animateWithDuration:down ? 0.2 : 0.47 delay:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
         for (UIView *glyph in glyphs) glyph.transform = down ? CGAffineTransformMakeScale(0.8, 0.8) : CGAffineTransformIdentity;
     } completion:nil];
@@ -1581,7 +1588,22 @@ static void CCPress(UIView *button, bool down) {
 
 %hook MRUTransportButton
 - (void)layoutSubviews {
+    // A glyph placed through its frame while shrunk would swell to 1.25, so the shrink is
+    // lifted for the time of the layout.
+    NSMutableArray<UIView *> *shrunk = [NSMutableArray array];
+    NSMutableArray<NSValue *> *kept = [NSMutableArray array];
+    if (CCAncestor(self, @"MRUControlCenterView")) {
+        for (UIView *glyph in CCGlyphs(self)) {
+            if (CGAffineTransformIsIdentity(glyph.transform)) continue;
+            [shrunk addObject:glyph];
+            [kept addObject:[NSValue valueWithCGAffineTransform:glyph.transform]];
+            [UIView performWithoutAnimation:^{ glyph.transform = CGAffineTransformIdentity; }];
+        }
+    }
     %orig;
+    [UIView performWithoutAnimation:^{
+        for (NSUInteger i = 0; i < shrunk.count; i++) shrunk[i].transform = kept[i].CGAffineTransformValue;
+    }];
     if (CCAncestor(self, @"MRUControlCenterView")) CCMask([self backgroundView], true);
     CCRefresh(self);
     if (self == CCPlayButton) CCQueryPlaying();
@@ -1875,6 +1897,21 @@ static NSDate *CCNextHour(NSInteger hour) {
 
 static __weak CC13Menu *CCMenuShown;
 
+// The system's press is left waiting for a list that never comes (it was refused and its touch
+// cancelled), so it would not answer a second time until Control Center is opened again. Taking
+// the interaction off its view and putting it back starts it afresh.
+static void CCRearm(UIView *source) {
+    id module = source ? CCModuleOf(source) : nil;
+    SEL get = NSSelectorFromString(@"clickPresentationInteraction");
+    if (![module respondsToSelector:get]) return;
+    id interaction = ((id (*)(id, SEL))objc_msgSend)(module, get);
+    if (![interaction respondsToSelector:@selector(view)]) return;
+    UIView *view = [(id<UIInteraction>)interaction view];
+    if (!view) return;
+    [view removeInteraction:interaction];
+    [view addInteraction:interaction];
+}
+
 @implementation CC13Menu
 
 + (void)showFrom:(UIView *)source activity:(FCUIActivityControl *)activity {
@@ -2009,6 +2046,8 @@ static __weak CC13Menu *CCMenuShown;
 - (void)dismiss:(bool)animated {
     if (CCMenuShown == self) CCMenuShown = nil;
     self.userInteractionEnabled = NO;
+    __weak UIView *pressed = self.source;
+    dispatch_async(dispatch_get_main_queue(), ^{ CCRearm(pressed); });
     UIView *modules = self.modules;
     if (!animated) {
         modules.alpha = 1;
