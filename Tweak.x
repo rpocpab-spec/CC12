@@ -1294,6 +1294,8 @@ static void CCCompact(MRUNowPlayingView *player, UIView *root) {
 
     MRUNowPlayingTransportControlsView *transport = [player transportControlsView];
     CCSetCenterY(transport, root, s.height * 0.72);
+    // The card hides the buttons while it lists outputs; closing it from the list must bring them back.
+    CCMask(transport, false);
     // Sizes from the iOS 12 compact module: the play triangle is 24 x 27 pt.
     CCTransport(transport, root, 0.17, 0.83, 1.0, 1.0, 0.79);
 }
@@ -1805,6 +1807,19 @@ static bool CCDNDTake(id lifetime) {
     return assertion != nil;
 }
 
+static bool CCDNDOn(void) {
+    NSError *error = nil;
+    return [CCDNDService() activeModeAssertionWithError:&error] != nil;
+}
+
+static bool CCDNDSwitch(bool on) {
+    if (!CCDNDService()) return false;
+    if (on) return CCDNDTake([NSClassFromString(@"DNDModeAssertionLifetime") lifetimeForUserRequest]);
+    NSError *error = nil;
+    CCDNDChoice = -1;
+    return [CCDNDService() invalidateAllActiveModeAssertionsWithError:&error] && !error;
+}
+
 static NSDate *CCNextHour(NSInteger hour) {
     NSDateComponents *match = [NSDateComponents new];
     match.hour = hour;
@@ -1929,7 +1944,8 @@ static __weak CC13Menu *CCMenuShown;
     [content addSubview:header];
     _moon = [[CC12Moon alloc] initWithFrame:CGRectMake(round(width / 2 - 12.5), 22, 25, 25)];
     [header addSubview:_moon];
-    [_moon setColour:on ? [UIColor colorWithRed:0.40 green:0.37 blue:0.87 alpha:1.0] : [UIColor whiteColor] animated:false];
+    // Inside the menu the moon stays white and still, whatever the state.
+    [_moon setColour:[UIColor whiteColor] animated:false];
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 60, width - 32, 22)];
     title.text = ru ? @"Не беспокоить" : @"Do Not Disturb";
     title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
@@ -2028,7 +2044,6 @@ static __weak CC13Menu *CCMenuShown;
     } else if (!CCDNDTake([NSClassFromString(@"DNDModeAssertionLifetime") lifetimeForUserRequest])) {
         return;
     }
-    [self.moon setColour:on ? [UIColor whiteColor] : [UIColor colorWithRed:0.40 green:0.37 blue:0.87 alpha:1.0] animated:true];
     [self refreshSource];
     for (UIView *view in self.card.contentView.subviews) {
         if ([view isKindOfClass:[CC13MenuRow class]]) ((CC13MenuRow *)view).check.hidden = YES;
@@ -2047,10 +2062,14 @@ static __weak CC13Menu *CCMenuShown;
         lifetime = [lifetimes lifetimeWithDateInterval:[[NSDateInterval alloc] initWithStartDate:[NSDate date]
                                                                                         endDate:end]];
     }
+    // The new choice replaces the old one instead of being added to it.
+    NSError *error = nil;
+    [CCDNDService() invalidateAllActiveModeAssertionsWithError:&error];
     if (!CCDNDTake(lifetime)) return;
     CCDNDChoice = row.tag;
-    row.check.hidden = NO;
-    [self.moon setColour:[UIColor colorWithRed:0.40 green:0.37 blue:0.87 alpha:1.0] animated:true];
+    for (UIView *view in self.card.contentView.subviews) {
+        if ([view isKindOfClass:[CC13MenuRow class]]) ((CC13MenuRow *)view).check.hidden = view != row;
+    }
     [self refreshSource];
     self.userInteractionEnabled = NO;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -2060,13 +2079,21 @@ static __weak CC13Menu *CCMenuShown;
 
 - (void)scheduleTapped {
     [self dismiss:false];
-    id center = [NSClassFromString(@"SBControlCenterController") valueForKey:@"sharedInstance"];
+    Class controlCenter = NSClassFromString(@"SBControlCenterController");
+    SEL shared = NSSelectorFromString(@"sharedInstance");
+    id center = [controlCenter respondsToSelector:shared] ? ((id (*)(id, SEL))objc_msgSend)(controlCenter, shared) : nil;
     SEL close = NSSelectorFromString(@"dismissAnimated:");
     if ([center respondsToSelector:close]) ((void (*)(id, SEL, BOOL))objc_msgSend)(center, close, YES);
-    id workspace = [NSClassFromString(@"LSApplicationWorkspace") valueForKey:@"defaultWorkspace"];
-    SEL open = NSSelectorFromString(@"openSensitiveURL:withOptions:");
-    if ([workspace respondsToSelector:open])
-        ((BOOL (*)(id, SEL, id, id))objc_msgSend)(workspace, open, [NSURL URLWithString:@"prefs:root=DO_NOT_DISTURB"], nil);
+    // Off the main thread: opening the page waits for SpringBoard, which would
+    // otherwise be waiting for itself and freeze.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        id workspace = [NSClassFromString(@"LSApplicationWorkspace") valueForKey:@"defaultWorkspace"];
+        SEL open = NSSelectorFromString(@"openSensitiveURL:withOptions:");
+        if ([workspace respondsToSelector:open])
+            ((BOOL (*)(id, SEL, id, id))objc_msgSend)(workspace, open,
+                [NSURL URLWithString:@"prefs:root=DO_NOT_DISTURB"], nil);
+    });
 }
 
 @end
@@ -2097,9 +2124,9 @@ static void CCDismissMenu(void) {
     _moon = [[CC12Moon alloc] initWithFrame:CGRectZero];
     [self addSubview:_moon];
     [self addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
-    // Shorter than the system's own press, which has to wait for this one.
+    // Long enough that an ordinary tap never opens the menu.
     UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(held:)];
-    hold.minimumPressDuration = 0.18;
+    hold.minimumPressDuration = 0.35;
     hold.delegate = self;
     [self addGestureRecognizer:hold];
     return self;
@@ -2150,16 +2177,22 @@ static void CCDismissMenu(void) {
 }
 
 - (void)tapped {
-    FCUIActivityControl *activity = self.activity;
-    id action = [activity respondsToSelector:@selector(defaultAction)] ? [activity defaultAction] : nil;
-    SEL perform = NSSelectorFromString(@"performWithSender:target:");
-    if ([action respondsToSelector:perform]) {
-        ((void (*)(id, SEL, id, id))objc_msgSend)(action, perform, activity, nil);
-    } else {
-        [activity sendActionsForControlEvents:UIControlEventTouchUpInside];
+    // On: every request for silence ends, a timed one included. Off: a plain
+    // "until I turn it off", as the iOS 13 button does.
+    bool on = self.active.boolValue || CCDNDOn();
+    if (!CCDNDSwitch(!on)) {
+        FCUIActivityControl *activity = self.activity;
+        id action = [activity respondsToSelector:@selector(defaultAction)] ? [activity defaultAction] : nil;
+        SEL perform = NSSelectorFromString(@"performWithSender:target:");
+        if ([action respondsToSelector:perform]) {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(action, perform, activity, nil);
+        } else {
+            [activity sendActionsForControlEvents:UIControlEventTouchUpInside];
+        }
     }
+    [self show:!on];
     __weak CC12FocusTile *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         CC12FocusTile *tile = weakSelf;
         if (tile.activity) [tile show:tile.activity.selected];
     });
@@ -2355,8 +2388,25 @@ static CGRect CCTallCard(CCUIContentModuleContainerViewController *module, CGRec
     return r;
 }
 
+// The small Focus tile has its own iOS 13 menu, so iOS 17 must not open its list on top of it.
+static bool CCFocusIsSmall(CCUIContentModuleContainerViewController *module) {
+    if (![[module moduleIdentifier] isEqualToString:CCFocusID] || [module isExpanded] || !module.isViewLoaded) return false;
+    CGSize s = [module moduleContentView].bounds.size;
+    return s.width > 40 && s.width < 100 && s.height < 100;
+}
+
 %group Modules
 %hook CCUIContentModuleContainerViewController
+- (BOOL)clickPresentationInteractionShouldBegin:(id)interaction {
+    return CCFocusIsSmall(self) ? NO : %orig;
+}
+- (BOOL)clickPresentationInteractionShouldPresent:(id)interaction {
+    return CCFocusIsSmall(self) ? NO : %orig;
+}
+- (void)expandModule {
+    if (CCFocusIsSmall(self)) return;
+    %orig;
+}
 - (CGRect)_containerFrameForExpandedState {
     return CCTallCard(self, %orig);
 }
