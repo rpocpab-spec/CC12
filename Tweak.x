@@ -123,12 +123,15 @@ typedef struct { CCPoint origin; CCSize size; } CCRect;
 static void CCVolumeGlyph(UIView *slider) {
     CGSize s = slider.bounds.size;
     if (s.width < 40 || s.width > 90 || s.height < s.width * 1.5) return;
-    bool volume = false;
-    for (UIResponder *r = slider; r && !volume; r = r.nextResponder) {
+    // Only the Control Center module: the pop-up shown for the volume buttons grows
+    // while it appears, and adjusting its glyph made it jump.
+    bool volume = false, module = false;
+    for (UIResponder *r = slider; r; r = r.nextResponder) {
         NSString *name = NSStringFromClass([r class]);
-        volume = [name containsString:@"Volume"] || [name containsString:@"Audio"];
+        if ([name containsString:@"Volume"] || [name containsString:@"Audio"]) volume = true;
+        if ([r isKindOfClass:NSClassFromString(@"CCUIContentModuleContainerViewController")]) module = true;
     }
-    if (!volume) return;
+    if (!volume || !module) return;
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithArray:slider.subviews];
     for (NSUInteger i = 0; i < queue.count; i++) {
         UIView *view = queue[i];
