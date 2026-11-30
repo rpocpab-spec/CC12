@@ -9,6 +9,6 @@ TWEAK_NAME = CC12
 
 CC12_FILES = Tweak.x
 CC12_CFLAGS = -fobjc-arc
-CC12_FRAMEWORKS = UIKit QuartzCore
+CC12_FRAMEWORKS = UIKit QuartzCore AVFoundation
 
 include $(THEOS_MAKE_PATH)/tweak.mk
