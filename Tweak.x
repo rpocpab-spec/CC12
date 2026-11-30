@@ -1043,7 +1043,6 @@ static void CCHideGlyphs(UIView *view, UIView *keep);
 static __weak UIView *CCPlayButton;
 static char CCIconKey;
 static char CCPauseKey;
-static char CCPressKey;
 
 static void CCQueryPlaying(void) {
     static void (*query)(dispatch_queue_t, void (^)(unsigned char));
@@ -1498,15 +1497,7 @@ static void CCPress(UIView *button, bool down) {
         id package = CCIvar(button, "_packageView");
         if ([package isKindOfClass:[UIView class]]) [glyphs addObject:package];
     }
-    NSTimeInterval wait = 0;
-    if (down) {
-        objc_setAssociatedObject(button, &CCPressKey, @(CACurrentMediaTime()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    } else {
-        // A touch that arrives and ends at once would otherwise show nothing.
-        double held = CACurrentMediaTime() - [objc_getAssociatedObject(button, &CCPressKey) doubleValue];
-        if (held < 0.15) wait = 0.15 - held;
-    }
-    [UIView animateWithDuration:down ? 0.2 : 0.47 delay:wait options:UIViewAnimationOptionAllowUserInteraction animations:^{
+    [UIView animateWithDuration:down ? 0.2 : 0.47 delay:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
         for (UIView *glyph in glyphs) glyph.transform = down ? CGAffineTransformMakeScale(0.8, 0.8) : CGAffineTransformIdentity;
     } completion:nil];
 }
@@ -1887,6 +1878,19 @@ static __weak CC13Menu *CCMenuShown;
 @implementation CC13Menu
 
 + (void)showFrom:(UIView *)source activity:(FCUIActivityControl *)activity {
+    // The finger that opened the menu is still down. Left to themselves, the recognisers above
+    // the tile would take its early lift for a tap beside the modules and close Control Center;
+    // the system's own list cancels them, so they are cancelled here too.
+    __weak UIView *pressed = source;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (UIView *view = pressed; view; view = view.superview) {
+            for (UIGestureRecognizer *recognizer in [view.gestureRecognizers copy]) {
+                if (!recognizer.enabled) continue;
+                recognizer.enabled = NO;
+                recognizer.enabled = YES;
+            }
+        }
+    });
     UIWindow *window = source.window;
     if (!window || CCMenuShown) return;
     UIView *host = window.rootViewController.view ?: window;
@@ -2392,6 +2396,43 @@ static bool CCFocusIsSmall(CCUIContentModuleContainerViewController *module) {
     return s.width > 40 && s.width < 100 && s.height < 100;
 }
 
+// The system swells the pressed tile and expects its own list to take over from there. With that
+// list refused, the tile would stay swollen until Control Center is opened again, so it is
+// brought back by hand.
+static void CCUnswell(CCUIContentModuleContainerViewController *module) {
+    if (!module.isViewLoaded) return;
+    NSMutableArray<UIView *> *views = [NSMutableArray array];
+    for (UIView *view = [module moduleContentView]; view; view = view.superview) {
+        [views addObject:view];
+        if (view == module.view) break;
+    }
+    SEL get = NSSelectorFromString(@"highlightWrapperView");
+    if ([module respondsToSelector:get]) {
+        UIView *wrapper = ((UIView *(*)(id, SEL))objc_msgSend)(module, get);
+        if ([wrapper isKindOfClass:[UIView class]]) {
+            [views addObject:wrapper];
+            [views addObjectsFromArray:wrapper.subviews];
+        }
+    }
+    [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:1 initialSpringVelocity:0
+        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{
+        for (UIView *view in views) {
+            if (!CGAffineTransformIsIdentity(view.transform)) view.transform = CGAffineTransformIdentity;
+            if (!CATransform3DIsIdentity(view.layer.sublayerTransform)) view.layer.sublayerTransform = CATransform3DIdentity;
+        }
+    } completion:nil];
+}
+
+static void CCUnswellSoon(CCUIContentModuleContainerViewController *module) {
+    __weak CCUIContentModuleContainerViewController *weakModule = module;
+    for (NSNumber *delay in @[@0.05, @0.6]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CCUIContentModuleContainerViewController *strongModule = weakModule;
+            if (strongModule && CCFocusIsSmall(strongModule)) CCUnswell(strongModule);
+        });
+    }
+}
+
 %group Modules
 %hook CCUIContentModuleContainerViewController
 // The press itself stays the system's; only what it opens is replaced.
@@ -2400,9 +2441,14 @@ static bool CCFocusIsSmall(CCUIContentModuleContainerViewController *module) {
     for (UIView *view in [self moduleContentView].subviews) {
         if (![view isKindOfClass:[CC12FocusTile class]]) continue;
         [CC13Menu showFrom:view activity:((CC12FocusTile *)view).activity];
+        CCUnswellSoon(self);
         return NO;
     }
     return %orig;
+}
+- (void)clickPresentationInteractionEnded:(id)interaction wasCancelled:(BOOL)cancelled {
+    %orig;
+    if (CCFocusIsSmall(self)) CCUnswellSoon(self);
 }
 - (void)expandModule {
     if (CCFocusIsSmall(self)) return;
