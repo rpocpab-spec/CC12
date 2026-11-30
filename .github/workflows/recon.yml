@@ -8,7 +8,15 @@ jobs:
       - name: Install ipsw
         run: brew install blacktop/tap/ipsw && ipsw version
 
+      - name: Keep the extracted firmware cache
+        id: dsc
+        uses: actions/cache@v4
+        with:
+          path: w/out
+          key: dsc-iphone8-12.4.1-v1
+
       - name: Download iOS 12 dyld cache from Apple
+        if: steps.dsc.outputs.cache-hit != 'true'
         run: |
           set -u
           mkdir -p w && cd w
@@ -78,7 +86,8 @@ jobs:
               print(line + note)
           PY
           full() { grep -v '^ *$' | sed -E 's/^0x[0-9a-f]+: +([0-9a-f]{2} ){4} *//' | grep -Ev '^(stp|ldp +x|pacibsp|retab|autibsp|nop|brk|eor|tbz)|objc_(retain|release|autorelease|unsafeClaim)|stack_chk' | cut -c1-130; }
-          dis() { ipsw dyld disass "$D" --symbol "$1" 2>/dev/null | python3 annotate.py "$D" | full; }
+          img() { case "$1" in *CCUI*) echo ControlCenterUI;; *) echo MediaControls;; esac; }
+          dis() { ipsw dyld disass "$D" --symbol "$1" --image "$(img "$1")" 2>&1 | python3 annotate.py "$D" | full; }
           cat *.h | grep -E '^[-+]\[' | sed 's/;$//' | awk '!seen[$0]++' > all.txt
           {
             echo "### classes"; echo '~~~'
