@@ -1663,9 +1663,23 @@ static CGRect CCTallCard(CCUIContentModuleContainerViewController *module, CGRec
 %end
 %end
 
-// ---------------------------------------------------------------- iOS 12 camera glyph
+// ---------------------------------------------------------------- Module glyphs
+
+// Aeroplane, camera and flashlight of iOS 13, taken from its Control Center by
+// OldWallpaper15. Without that package the drawings below are used.
+static UIImage *CC13Module(NSString *name) {
+    NSString *path = [NSString stringWithFormat:@"/var/jb/Library/OldWallpaper15/Control/%@@2x.png", name];
+    CGImageRef file = [UIImage imageWithContentsOfFile:path].CGImage;
+    if (!file) return nil;
+    return [[UIImage imageWithCGImage:file scale:2 orientation:UIImageOrientationUp]
+        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
 
 static UIImage *CCCameraImage(void) {
+    // One instance: the caller compares the pointers.
+    static UIImage *system;
+    if (!system) system = CC13Module(@"CameraGlyph");
+    if (system) return system;
     static UIImage *image;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1734,7 +1748,7 @@ static UIImage *CCDrawFlashlight(bool on) {
 
 static UIImage *CCFlashlightImage(bool on) {
     static UIImage *images[2];
-    if (!images[on]) images[on] = CCDrawFlashlight(on);
+    if (!images[on]) images[on] = CC13Module(on ? @"FlashlightOn" : @"FlashlightOff") ?: CCDrawFlashlight(on);
     return images[on];
 }
 
@@ -1750,6 +1764,9 @@ static bool CCIsModuleNamed(UIViewController *controller, NSString *name) {
 
 // The iOS 12 aeroplane, traced from the screenshot (23.2 x 21.3 pt in a 52 pt button).
 static UIImage *CCPlaneImage(void) {
+    static UIImage *system;
+    if (!system) system = CC13Module(@"AirplaneGlyph");
+    if (system) return system;
     static UIImage *image;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1800,6 +1817,7 @@ static void CCAirplane(UIView *button) {
     UIImageView *plane = objc_getAssociatedObject(button, &key);
     if (!plane) {
         plane = [[UIImageView alloc] initWithImage:CCPlaneImage()];
+        plane.tintColor = [UIColor whiteColor];
         objc_setAssociatedObject(button, &key, plane, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (plane.superview != button) [button addSubview:plane];
@@ -1807,7 +1825,7 @@ static void CCAirplane(UIView *button) {
     CCHideGlyphs(button, plane);
     CGSize s = button.bounds.size;
     CGFloat scale = MIN(s.width, s.height) / 52.0;
-    plane.bounds = CGRectMake(0, 0, 23.2 * scale, 21.3 * scale);
+    plane.bounds = CGRectMake(0, 0, plane.image.size.width * scale, plane.image.size.height * scale);
     plane.center = CGPointMake(s.width / 2, s.height / 2);
 }
 
