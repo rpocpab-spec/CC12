@@ -219,6 +219,17 @@ static void CCDump(UIView *view, NSString *name) {
 
 // ---------------------------------------------------------------- Player overlay (expanded, iOS 12)
 
+// Expanded player metrics in points, read from MediaControls in iOS 12.4.1
+// (iPhone 8, same 375x667 screen as the SE 2020).
+static const CGFloat CCInset = 24.0;        // content inset of the player
+static const CGFloat CCArtworkRadius = 4.0; // continuous corner radius of the cover
+static const CGFloat CCTextGap = 12.0;      // cover to title
+static const CGFloat CCVolumeHeight = 64.0; // volume area at the bottom
+
+static CGFloat CCTextX(CGFloat width) {
+    return CCInset + width * 0.209 + CCTextGap;
+}
+
 @interface CC12Overlay : UIView
 @property (nonatomic, weak) MRUNowPlayingView *player;
 @property (nonatomic, strong) UIView *separator;
@@ -306,8 +317,8 @@ static bool CCIsIdle(UIView *player) {
     self.progressLine.frame = CGRectMake(w * 0.096, h * 0.357 - 1.5, w * 0.82, 3);
     self.routeLabel.font = [UIFont systemFontOfSize:w * 0.042];
     self.titleLabel.font = [UIFont boldSystemFontOfSize:w * 0.058];
-    self.routeLabel.frame = CGRectMake(w * 0.334, h * 0.117 - w * 0.03, w * 0.43, w * 0.06);
-    self.titleLabel.frame = CGRectMake(w * 0.334, h * 0.169 - w * 0.04, w * 0.43, w * 0.08);
+    self.routeLabel.frame = CGRectMake(CCTextX(w), h * 0.117 - w * 0.03, w * 0.43, w * 0.06);
+    self.titleLabel.frame = CGRectMake(CCTextX(w), h * 0.169 - w * 0.04, w * 0.43, w * 0.08);
 
     CGFloat d = w * 0.124;
     self.airPlay.frame = CGRectMake(w * 0.875 - d / 2, h * 0.142 - d / 2, d, d);
@@ -328,13 +339,13 @@ static bool CCIsIdle(UIView *player) {
     }
     [self.volume setThumbImage:thumb forState:UIControlStateNormal];
     [self.volume setThumbImage:thumb forState:UIControlStateHighlighted];
-    self.volume.frame = CGRectMake(w * 0.227, h * 0.917 - 18, w * 0.532, 36);
+    self.volume.frame = CGRectMake(w * 0.227, h - CCVolumeHeight / 2 - 18, w * 0.532, 36);
 
     UIImageSymbolConfiguration *small = [UIImageSymbolConfiguration configurationWithPointSize:w * 0.042];
     self.low.image = [UIImage systemImageNamed:@"speaker.fill" withConfiguration:small];
     self.high.image = [UIImage systemImageNamed:@"speaker.wave.3.fill" withConfiguration:small];
-    self.low.frame = CGRectMake(w * 0.131 - 20, h * 0.917 - 15, 40, 30);
-    self.high.frame = CGRectMake(w * 0.869 - 20, h * 0.917 - 15, 40, 30);
+    self.low.frame = CGRectMake(w * 0.131 - 20, h - CCVolumeHeight / 2 - 15, 40, 30);
+    self.high.frame = CGRectMake(w * 0.869 - 20, h - CCVolumeHeight / 2 - 15, 40, 30);
 }
 
 @end
@@ -408,6 +419,21 @@ static void CCCompact(MRUNowPlayingView *player, UIView *root) {
     CCTransport(transport, root, 0.17, 0.83, 1.34, 1.17);
 }
 
+static void CCRound(UIView *artwork, CGFloat radius) {
+    if (!artwork) return;
+    NSMutableArray *views = [NSMutableArray arrayWithObject:artwork];
+    for (NSString *name in @[@"_artworkImageView", @"_placeholderBackground"]) {
+        id view = CCIvar(artwork, name.UTF8String);
+        if ([view isKindOfClass:[UIView class]]) [views addObject:view];
+    }
+    for (UIView *view in views) {
+        if (view.layer.cornerRadius == radius) continue;
+        view.layer.cornerRadius = radius;
+        view.layer.cornerCurve = kCACornerCurveContinuous;
+        if (view != artwork) view.layer.masksToBounds = YES;
+    }
+}
+
 static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
     CGFloat w = player.bounds.size.width, h = player.bounds.size.height;
     UILabel *mini = objc_getAssociatedObject(root, &CCLabelKey);
@@ -430,7 +456,8 @@ static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
 
     UIView *artwork = [player artworkView];
     CCMask(artwork, false);
-    CCPlace(artwork, CGRectMake(w * 0.083, h * 0.063, w * 0.209, w * 0.209), player);
+    CCPlace(artwork, CGRectMake(CCInset, CCInset, w * 0.209, w * 0.209), player);
+    CCRound(artwork, CCArtworkRadius);
 
     MRUNowPlayingHeaderView *header = [player headerView];
     CCMask([header routingButton], true);
@@ -438,7 +465,7 @@ static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
     if ([root respondsToSelector:@selector(routingButton)]) CCMask([(MRUControlCenterView *)root routingButton], true);
     UIView *labels = [header labelView];
     CCMask(labels, idle);
-    CGRect text = CGRectMake(w * 0.334, h * 0.063, w * 0.43, h * 0.159);
+    CGRect text = CGRectMake(CCTextX(w), CCInset, w * 0.43, h * 0.159);
     CCPlace(header, text, player);
     CCPlace(labels, text, player);
 
