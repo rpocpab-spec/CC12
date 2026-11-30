@@ -345,7 +345,7 @@ static bool CCIsIdle(UIView *player) {
     self.progressLine.frame = CCCardRect(card, 25, 121, 267, 3);
     self.tile.frame = CCCardRect(card, CCCover.origin.x, CCCover.origin.y, CCCover.size.width, CCCover.size.height);
     self.appIcon.frame = CGRectInset(self.tile.bounds, 14 * k, 14 * k);
-    self.routeLabel.font = [UIFont systemFontOfSize:11 * k weight:UIFontWeightMedium];
+    self.routeLabel.font = [UIFont systemFontOfSize:10 * k weight:UIFontWeightMedium];
     self.titleLabel.font = [UIFont boldSystemFontOfSize:15.5 * k];
     self.routeLabel.frame = CCCardRect(card, 87.5, 32, 150, 16);
     self.titleLabel.frame = CCCardRect(card, 87.5, 47, 150, 22);
@@ -704,6 +704,7 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
 @property (nonatomic, weak) FCUIActivityControl *activity;
 @property (nonatomic, strong) UIImageView *moon;
 @property (nonatomic, strong) NSNumber *active;
+@property (nonatomic, strong) UIVisualEffectView *platter;
 @end
 
 @implementation CC12FocusTile
@@ -712,6 +713,11 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.layer.cornerRadius = 19;
     self.layer.cornerCurve = kCACornerCurveContinuous;
+    self.clipsToBounds = YES;
+    // The Focus module draws its own background, so hiding its content removes it.
+    _platter = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    _platter.userInteractionEnabled = NO;
+    [self addSubview:_platter];
     UIImageSymbolConfiguration *size = [UIImageSymbolConfiguration configurationWithPointSize:28 weight:UIImageSymbolWeightRegular];
     _moon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"moon.fill" withConfiguration:size]];
     _moon.tintColor = [UIColor whiteColor];
@@ -723,6 +729,7 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+    self.platter.frame = self.bounds;
     self.moon.bounds = self.bounds;
     self.moon.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
 }
@@ -739,6 +746,7 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
     bool animate = self.active != nil;
     self.active = @(on);
     void (^colors)(void) = ^{
+        self.platter.alpha = on ? 0.0 : 1.0;
         self.backgroundColor = on ? [UIColor colorWithWhite:1.0 alpha:0.95] : [UIColor clearColor];
         self.moon.tintColor = on ? [UIColor colorWithRed:0.39 green:0.35 blue:0.85 alpha:1.0] : [UIColor whiteColor];
     };
@@ -806,71 +814,79 @@ static void CCFocus(CCUIContentModuleContainerViewController *module) {
     CCDump(host, @"focus");
 }
 
+// Hides a view's drawing but leaves it able to receive the tap that opens the list.
+static void CCConceal(UIView *view, bool hide) {
+    static char key;
+    bool hidden = objc_getAssociatedObject(view, &key) != nil;
+    if (hide == hidden) return;
+    view.layer.mask = hide ? [CALayer layer] : nil;
+    objc_setAssociatedObject(view, &key, hide ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 // The wide tile: glyph on the left, two-line caption beside it.
+@interface CC12MirrorTile : UIView
+@property (nonatomic, strong) UIImageView *glyph;
+@property (nonatomic, strong) UILabel *caption;
+@end
+
+@implementation CC12MirrorTile
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.userInteractionEnabled = NO;
+    self.layer.cornerRadius = 19;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    UIImageSymbolConfiguration *size = [UIImageSymbolConfiguration configurationWithPointSize:26 weight:UIImageSymbolWeightRegular];
+    _glyph = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"rectangle.on.rectangle" withConfiguration:size]];
+    _glyph.contentMode = UIViewContentModeCenter;
+    _caption = [UILabel new];
+    _caption.numberOfLines = 2;
+    _caption.font = [UIFont systemFontOfSize:13];
+    _caption.adjustsFontSizeToFitWidth = YES;
+    _caption.minimumScaleFactor = 0.7;
+    _caption.text = CCRussian() ? @"Повтор\nэкрана" : @"Screen\nMirroring";
+    [self addSubview:_glyph];
+    [self addSubview:_caption];
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    self.glyph.frame = CGRectMake(0, 0, w * 0.48, h);
+    self.caption.frame = CGRectMake(w * 0.48, 0, w * 0.52 - 6, h);
+}
+
+@end
+
 static void CCMirror(CCUIContentModuleContainerViewController *module) {
-    static char labelKey, glyphKey;
+    static char key;
     UIView *host = [module moduleContentView];
     UIView *content = [module contentViewController].view;
     if (!host || !content) return;
     CGSize s = host.bounds.size;
     bool wide = ![module isExpanded] && s.height > 40 && s.height < 100 && s.width > s.height * 1.6;
-    UILabel *label = objc_getAssociatedObject(module, &labelKey);
-
-    NSHashTable *moved = objc_getAssociatedObject(module, &glyphKey);
-    if (!moved) {
-        moved = [NSHashTable weakObjectsHashTable];
-        objc_setAssociatedObject(module, &glyphKey, moved, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CC12MirrorTile *tile = objc_getAssociatedObject(module, &key);
+    if (wide && !tile) {
+        tile = [[CC12MirrorTile alloc] initWithFrame:host.bounds];
+        objc_setAssociatedObject(module, &key, tile, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    if (!tile) return;
+    CCConceal(content, wide);
+    tile.hidden = !wide;
+    if (!wide) return;
+
     __block bool selected = false;
-    NSMutableArray<UIView *> *glyphs = [NSMutableArray array];
     Class buttonClass = NSClassFromString(@"CCUIButtonModuleView");
     CCWalk(content, ^(UIView *view) {
         if ([view isKindOfClass:buttonClass] && ((UIControl *)view).selected) selected = true;
-        NSString *name = NSStringFromClass([view class]);
-        if (![name containsString:@"CAPackageView"] && ![view isKindOfClass:[UIImageView class]]) return;
-        if (view.bounds.size.width > 100) return;
-        for (UIView *outer in glyphs) {
-            if ([view isDescendantOfView:outer]) return;
-        }
-        [glyphs addObject:view];
     });
-
-    if (!wide) {
-        for (UIView *glyph in moved.allObjects) {
-            CGAffineTransform t = glyph.transform;
-            t.tx = 0;
-            glyph.transform = t;
-        }
-        [moved removeAllObjects];
-        label.hidden = YES;
-        return;
-    }
-    CGFloat dx = s.width * 0.24 - s.width / 2;
-    for (UIView *glyph in glyphs) {
-        CGAffineTransform t = glyph.transform;
-        if (fabs(t.tx - dx) > 0.5) {
-            t.tx = dx;
-            glyph.transform = t;
-        }
-        [moved addObject:glyph];
-    }
-    if (!label) {
-        label = [UILabel new];
-        label.numberOfLines = 2;
-        label.font = [UIFont systemFontOfSize:13];
-        label.adjustsFontSizeToFitWidth = YES;
-        label.minimumScaleFactor = 0.7;
-        label.userInteractionEnabled = NO;
-        label.text = CCRussian() ? @"Повтор\nэкрана" : @"Screen\nMirroring";
-        objc_setAssociatedObject(module, &labelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    label.textColor = selected ? [UIColor blackColor] : [UIColor whiteColor];
-    label.hidden = NO;
-    if (label.superview != host) [host addSubview:label];
-    else if (host.subviews.lastObject != label) [host bringSubviewToFront:label];
-    CGFloat x = s.width * 0.45;
-    CGRect frame = CGRectMake(x, 0, s.width - x - 6, s.height);
-    if (!CGRectEqualToRect(label.frame, frame)) label.frame = frame;
+    tile.backgroundColor = selected ? [UIColor colorWithWhite:1.0 alpha:0.95] : [UIColor clearColor];
+    tile.glyph.tintColor = selected ? [UIColor systemBlueColor] : [UIColor whiteColor];
+    tile.caption.textColor = selected ? [UIColor blackColor] : [UIColor whiteColor];
+    if (tile.superview != host) [host addSubview:tile];
+    else if (host.subviews.lastObject != tile) [host bringSubviewToFront:tile];
+    if (!CGRectEqualToRect(tile.frame, host.bounds)) tile.frame = host.bounds;
     CCDump(host, @"mirroring");
 }
 
@@ -893,8 +909,32 @@ static void CCModuleRefresh(CCUIContentModuleContainerViewController *module) {
     });
 }
 
+static CGRect CCTallCard(CCUIContentModuleContainerViewController *module, CGRect r) {
+    Class player = NSClassFromString(@"MRUControlCenterViewController");
+    if (![[module contentViewController] isKindOfClass:player]) return r;
+    if (fabs(r.size.width - CCCardWidth) > 2 || r.size.height < 200 || r.size.height > CCCardHeight - 0.5) return r;
+    if (r.origin.y > 40) r.origin.y -= (CCCardHeight - r.size.height) / 2;
+    r.size.height = CCCardHeight;
+    return r;
+}
+
 %group Modules
 %hook CCUIContentModuleContainerViewController
+- (CGRect)_containerFrameForExpandedState {
+    return CCTallCard(self, %orig);
+}
+- (CGRect)_contentFrameForExpandedState {
+    return CCTallCard(self, %orig);
+}
+- (CGRect)_contentBoundsForExpandedState {
+    return CCTallCard(self, %orig);
+}
+- (CGRect)_backgroundFrameForExpandedState {
+    return CCTallCard(self, %orig);
+}
+- (CGRect)_presentationFrameForExpandedState {
+    return CCTallCard(self, %orig);
+}
 - (void)viewDidLayoutSubviews {
     %orig;
     CCModuleRefresh(self);
