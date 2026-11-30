@@ -14,8 +14,12 @@ jobs:
           mkdir -p w && cd w
           URL=$(ipsw download ipsw --device iPhone10,4 --version 12.4.1 --urls | grep -Eo 'https?://[^ "]+\.ipsw' | head -1)
           case "$URL" in https://updates.cdn-apple.com/*|https://*.apple.com/*|http://updates-http.cdn-apple.com/*|http://*.apple.com/*) ;; *) echo "not an Apple URL: $URL"; exit 1;; esac
-          ipsw extract --dyld --dyld-arch arm64 --remote "$URL" -o out
-          find out -type f | head -20
+          curl -fsSL -o fw.ipsw "$URL"
+          F=$(unzip -l fw.ipsw | grep -E '\.dmg$' | sort -n | tail -1 | awk '{print $NF}')
+          unzip -q fw.ipsw "$F" && rm fw.ipsw
+          hdiutil attach -nobrowse -readonly -mountpoint "$PWD/mnt" "$F"
+          mkdir -p out && cp mnt/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64 out/
+          ls -l out
 
       - name: Media player and grid layout values
         run: |
