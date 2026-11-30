@@ -923,6 +923,45 @@ static UILabel *CCMiniTitle(UIView *root) {
     return label;
 }
 
+static char CCRouteKey;
+
+// Opens the list of outputs the way the hidden iOS 17 button would.
+static void CCOpenRoutes(UIView *root) {
+    __block UIControl *system = nil;
+    __block UIView *player = nil;
+    CCWalk(root, ^(UIView *view) {
+        if ([view isKindOfClass:NSClassFromString(@"MRUControlCenterRouteButton")]) system = (UIControl *)view;
+        if ([view isKindOfClass:NSClassFromString(@"MRUNowPlayingView")]) player = view;
+    });
+    if (system.allTargets.count) [system sendActionsForControlEvents:UIControlEventTouchUpInside];
+    else if (player) [CCPlayerController(player) didSelectRoutingButton:system];
+}
+
+// The AirPlay button in the corner of the small module, placed as in iOS 13.
+static void CCMiniRoute(UIView *root) {
+    UIButton *button = objc_getAssociatedObject(root, &CCRouteKey);
+    if (!button) {
+        button = [UIButton buttonWithType:UIButtonTypeSystem];
+        button.tintColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+        __weak UIView *weakRoot = root;
+        [button addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            UIView *strongRoot = weakRoot;
+            if (strongRoot) CCOpenRoutes(strongRoot);
+        }] forControlEvents:UIControlEventTouchUpInside];
+        objc_setAssociatedObject(root, &CCRouteKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (button.superview != root) [root addSubview:button];
+    else if (root.subviews.lastObject != button) [root bringSubviewToFront:button];
+    button.hidden = NO;
+    CGFloat w = root.bounds.size.width, h = root.bounds.size.height;
+    UIImage *icon = CCAirPlayImage();
+    CGFloat k = w * 0.119 / icon.size.width;
+    if (fabs([button imageForState:UIControlStateNormal].size.width - icon.size.width * k) > 0.5)
+        [button setImage:CCScaled(icon, k) forState:UIControlStateNormal];
+    CGFloat side = w * 0.26;
+    CCPlace(button, CGRectMake(w * 0.87 - side / 2, h * 0.133 - side / 2, side, side), root);
+}
+
 // The iOS 17 button left of the transport controls (the favourite star).
 static void CCHideLeading(MRUNowPlayingTransportControlsView *controls) {
     if ([controls respondsToSelector:@selector(leadingButton)]) CCMask([controls leadingButton], true);
@@ -938,6 +977,7 @@ static void CCCompact(MRUNowPlayingView *player, UIView *root) {
     CCHideLeading([player transportControlsView]);
     CCMask([player artworkView], true);
     CCMask([player timeControlsView], true);
+    CCMiniRoute(root);
     CCMask([player volumeControlsView], true);
 
     bool idle = CCIsIdle(player);
@@ -1092,6 +1132,8 @@ static void CCApply(UIView *root) {
     bool compact = s.width > 100 && s.width < 210 && fabs(s.width - s.height) < 30;
     bool expanded = s.width >= 250 && s.height >= 250;
     Class playing = NSClassFromString(@"MRUNowPlayingView");
+    UIView *route = objc_getAssociatedObject(root, &CCRouteKey);
+    if (!compact) route.hidden = YES;
     __block bool found = false;
     CCWalk(root, ^(UIView *view) {
         if ([view isKindOfClass:playing] && view.bounds.size.width > 0) {
