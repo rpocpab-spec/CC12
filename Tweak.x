@@ -273,10 +273,11 @@ static UIImage *CCPlayImage(void) {
     });
 }
 
+// Proportions from an iOS 11 screenshot of the same player with music playing.
 static UIImage *CCPauseImage(void) {
-    return CCIcon(26, 32, ^(CGContextRef c) {
-        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(1, 0, 8.5, 32) cornerRadius:1.5] fill];
-        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(16.5, 0, 8.5, 32) cornerRadius:1.5] fill];
+    return CCIcon(25.7, 33, ^(CGContextRef c) {
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, 11, 33) cornerRadius:1.8] fill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(14.7, 0, 11, 33) cornerRadius:1.8] fill];
     });
 }
 
