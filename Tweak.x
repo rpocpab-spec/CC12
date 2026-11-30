@@ -1,0 +1,801 @@
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#include <dlfcn.h>
+
+// ---------------------------------------------------------------- Interfaces
+
+typedef struct { unsigned long long x; unsigned long long y; } CCPoint;
+typedef struct { unsigned long long width; unsigned long long height; } CCSize;
+typedef struct { CCPoint origin; CCSize size; } CCRect;
+
+@interface MRUNowPlayingInfo : NSObject
+- (NSString *)title;
+- (bool)showPlaceholder;
+@end
+@interface MRUMetadataController : NSObject
+- (MRUNowPlayingInfo *)nowPlayingInfo;
+@end
+@interface MRUNowPlayingController : NSObject
+- (MRUMetadataController *)metadataController;
+@end
+@interface MRUNowPlayingViewController : UIViewController
+- (MRUNowPlayingController *)controller;
+- (void)didSelectRoutingButton:(id)button;
+@end
+@interface MRUNowPlayingHeaderView : UIView
+- (UIView *)labelView;
+- (UIView *)routingButton;
+@end
+@interface MRUNowPlayingTimeControlsView : UIView
+- (UIView *)slider;
+@end
+@interface MRUNowPlayingVolumeControlsView : UIView
+- (UISlider *)slider;
+- (void)sliderValueChanged:(id)slider;
+@end
+@interface MRUNowPlayingTransportControlsView : UIView
+- (UIView *)leftButton;
+- (UIView *)centerButton;
+- (UIView *)rightButton;
+- (UIView *)leadingButton;
+- (UIView *)routingButton;
+@end
+@interface MRUNowPlayingView : UIView
+- (UIView *)artworkView;
+- (MRUNowPlayingHeaderView *)headerView;
+- (MRUNowPlayingTimeControlsView *)timeControlsView;
+- (MRUNowPlayingTransportControlsView *)transportControlsView;
+- (MRUNowPlayingVolumeControlsView *)volumeControlsView;
+@end
+@interface MRUControlCenterView : UIView
+- (UIView *)routingButton;
+- (UIView *)moreButton;
+@end
+@interface MRUControlCenterViewController : UIViewController
+@end
+@interface MRUControlCenterRouteButton : UIControl
+@end
+@interface MRUTransportButton : UIButton
+@end
+@interface CCUIButtonModuleViewController : UIViewController
+- (UIView *)buttonView;
+- (bool)isExpanded;
+- (UIImage *)glyphImage;
+- (void)setGlyphImage:(UIImage *)image;
+- (void)setSelectedGlyphImage:(UIImage *)image;
+- (void)setGlyphPackageDescription:(id)description;
+- (id)glyphPackageDescription;
+@end
+@interface MRUMirroringViewController : CCUIButtonModuleViewController
+@end
+@interface FCUIActivityControl : UIControl
+@end
+
+// ---------------------------------------------------------------- No stretching
+
+%group Fluid
+%hook _UIFluidSliderInteraction
+
+- (long long)_elasticity {
+    return 0;
+}
+
+- (void)_setElasticity:(long long)value {
+    %orig(0);
+}
+
+- (double)_driftFactor {
+    return 0.0;
+}
+
+- (bool)_shouldScaleOnIndirectInput {
+    return false;
+}
+
+- (void)_setShouldScaleOnIndirectInput:(bool)value {
+    %orig(false);
+}
+
+- (void)_targetNewScale:(double)scale {
+    %orig(1.0);
+}
+
+%end
+%end
+
+%group Sliders
+%hook CCUIBaseSliderView
+
+- (double)_effectiveStretchAmount {
+    return 0.0;
+}
+
+- (double)elasticContentStretchAmount {
+    return 0.0;
+}
+
+- (void)setElasticContentStretchAmount:(double)amount {
+    %orig(0.0);
+}
+
+- (bool)shouldScaleWithButtonInput {
+    return false;
+}
+
+- (void)setShouldScaleWithButtonInput:(bool)value {
+    %orig(false);
+}
+
+- (bool)shouldAlwaysEnableButtonElasticity {
+    return false;
+}
+
+%end
+%end
+
+// ---------------------------------------------------------------- Helpers
+
+static void CCWalk(UIView *view, void (^block)(UIView *)) {
+    block(view);
+    for (UIView *child in view.subviews) CCWalk(child, block);
+}
+
+static id CCIvar(id object, const char *name) {
+    Ivar ivar = class_getInstanceVariable([object class], name);
+    return ivar ? object_getIvar(object, ivar) : nil;
+}
+
+static UIView *CCAncestor(UIView *view, NSString *name) {
+    Class cls = NSClassFromString(name);
+    while (view && ![view isKindOfClass:cls]) view = view.superview;
+    return view;
+}
+
+static bool CCRussian(void) {
+    return [[NSLocale preferredLanguages].firstObject hasPrefix:@"ru"];
+}
+
+// An empty mask survives iOS resetting alpha and hidden.
+static void CCMask(UIView *view, bool hide) {
+    static char key;
+    if (!view) return;
+    bool masked = objc_getAssociatedObject(view, &key) != nil;
+    if (hide == masked) return;
+    if (hide) {
+        objc_setAssociatedObject(view, &key, @(view.userInteractionEnabled), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        view.layer.mask = [CALayer layer];
+        view.userInteractionEnabled = NO;
+    } else {
+        view.userInteractionEnabled = [objc_getAssociatedObject(view, &key) boolValue];
+        view.layer.mask = nil;
+        objc_setAssociatedObject(view, &key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+// Places a view at a rectangle given in the coordinates of root.
+static void CCPlace(UIView *view, CGRect target, UIView *root) {
+    if (!view.superview) return;
+    CGRect r = [view.superview convertRect:target fromView:root];
+    CGRect f = view.frame;
+    if (fabs(r.origin.x - f.origin.x) > 0.5 || fabs(r.origin.y - f.origin.y) > 0.5 ||
+        fabs(r.size.width - f.size.width) > 0.5 || fabs(r.size.height - f.size.height) > 0.5) {
+        view.frame = r;
+    }
+}
+
+static void CCSetCenterY(UIView *view, UIView *root, CGFloat y) {
+    if (!view.superview) return;
+    CGPoint p = [view.superview convertPoint:CGPointMake(0, y) fromView:root];
+    if (fabs(p.y - view.center.y) > 0.5) view.center = CGPointMake(view.center.x, p.y);
+}
+
+// ---------------------------------------------------------------- Diagnostics
+
+static void CCDumpView(UIView *view, int depth, NSMutableString *out) {
+    CGRect f = view.frame;
+    [out appendFormat:@"%*s%@ {%.0f,%.0f,%.0f,%.0f}%@", depth * 2, "", NSStringFromClass([view class]),
+        f.origin.x, f.origin.y, f.size.width, f.size.height, view.hidden ? @" hidden" : @""];
+    if (view.alpha < 0.99) [out appendFormat:@" a=%.2f", view.alpha];
+    if ([view isKindOfClass:[UILabel class]]) [out appendFormat:@" '%@'", ((UILabel *)view).text];
+    [out appendString:@"\n"];
+    for (UIView *child in view.subviews) CCDumpView(child, depth + 1, out);
+}
+
+static void CCDump(UIView *view, NSString *name) {
+    static NSMutableSet *done;
+    if (!done) done = [NSMutableSet set];
+    if ([done containsObject:name]) return;
+    [done addObject:name];
+    __weak UIView *weakView = view;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *top = weakView.window ?: weakView;
+        if (!top) return;
+        NSMutableString *out = [NSMutableString string];
+        CCDumpView(top, 0, out);
+        NSString *path = [NSString stringWithFormat:@"/var/mobile/Documents/CC12-%@.txt", name];
+        [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    });
+}
+
+// ---------------------------------------------------------------- Player overlay (expanded, iOS 12)
+
+@interface CC12Overlay : UIView
+@property (nonatomic, weak) MRUNowPlayingView *player;
+@property (nonatomic, strong) UIView *separator;
+@property (nonatomic, strong) UIView *progressLine;
+@property (nonatomic, strong) UILabel *routeLabel;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UIButton *airPlay;
+@property (nonatomic, strong) UISlider *volume;
+@property (nonatomic, strong) UIImageView *low;
+@property (nonatomic, strong) UIImageView *high;
+@end
+
+static MRUNowPlayingViewController *CCPlayerController(UIView *view) {
+    Class cls = NSClassFromString(@"MRUNowPlayingViewController");
+    for (UIResponder *r = view; r; r = r.nextResponder) {
+        if ([r isKindOfClass:cls]) return (MRUNowPlayingViewController *)r;
+    }
+    return nil;
+}
+
+static bool CCIsIdle(UIView *player) {
+    MRUNowPlayingViewController *vc = CCPlayerController(player);
+    if (!vc) return false;
+    MRUNowPlayingInfo *info = [[[vc controller] metadataController] nowPlayingInfo];
+    return !info || [info showPlaceholder] || [info title].length == 0;
+}
+
+@implementation CC12Overlay
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    UIColor *dim = [UIColor colorWithWhite:1.0 alpha:0.18];
+    _separator = [UIView new];
+    _separator.backgroundColor = dim;
+    _progressLine = [UIView new];
+    _progressLine.backgroundColor = dim;
+    _routeLabel = [UILabel new];
+    _routeLabel.text = @"iPhone";
+    _routeLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+    _titleLabel = [UILabel new];
+    _titleLabel.text = CCRussian() ? @"Музыка" : @"Music";
+    _titleLabel.textColor = [UIColor whiteColor];
+    _airPlay = [UIButton buttonWithType:UIButtonTypeSystem];
+    _airPlay.tintColor = [UIColor whiteColor];
+    _airPlay.backgroundColor = dim;
+    [_airPlay addTarget:self action:@selector(routeTapped:) forControlEvents:UIControlEventTouchUpInside];
+    _volume = [UISlider new];
+    _volume.minimumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.85];
+    _volume.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.22];
+    [_volume addTarget:self action:@selector(volumeChanged:) forControlEvents:UIControlEventValueChanged];
+    _low = [UIImageView new];
+    _high = [UIImageView new];
+    for (UIImageView *icon in @[_low, _high]) {
+        icon.tintColor = [UIColor colorWithWhite:1.0 alpha:0.6];
+        icon.contentMode = UIViewContentModeCenter;
+    }
+    for (UIView *v in @[_separator, _progressLine, _routeLabel, _titleLabel, _airPlay, _volume, _low, _high]) {
+        [self addSubview:v];
+    }
+    return self;
+}
+
+// Only the controls take touches; everything else falls through to the real player.
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    return hit == self ? nil : hit;
+}
+
+- (void)routeTapped:(UIButton *)sender {
+    [CCPlayerController(self.player) didSelectRoutingButton:sender];
+}
+
+- (void)volumeChanged:(UISlider *)sender {
+    MRUNowPlayingVolumeControlsView *controls = [self.player volumeControlsView];
+    UISlider *real = [controls slider];
+    if (!real) return;
+    real.value = sender.value;
+    [controls sliderValueChanged:real];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    self.separator.frame = CGRectMake(0, h * 0.286, w, 0.5);
+    self.progressLine.frame = CGRectMake(w * 0.096, h * 0.357 - 1.5, w * 0.82, 3);
+    self.routeLabel.font = [UIFont systemFontOfSize:w * 0.042];
+    self.titleLabel.font = [UIFont boldSystemFontOfSize:w * 0.058];
+    self.routeLabel.frame = CGRectMake(w * 0.334, h * 0.117 - w * 0.03, w * 0.43, w * 0.06);
+    self.titleLabel.frame = CGRectMake(w * 0.334, h * 0.169 - w * 0.04, w * 0.43, w * 0.08);
+
+    CGFloat d = w * 0.124;
+    self.airPlay.frame = CGRectMake(w * 0.875 - d / 2, h * 0.142 - d / 2, d, d);
+    self.airPlay.layer.cornerRadius = d / 2;
+    UIImageSymbolConfiguration *air = [UIImageSymbolConfiguration configurationWithPointSize:d * 0.46 weight:UIImageSymbolWeightMedium];
+    [self.airPlay setImage:[UIImage systemImageNamed:@"airplayaudio" withConfiguration:air] forState:UIControlStateNormal];
+
+    CGFloat knob = round(w * 0.051 * 1.25);
+    static CGFloat thumbSize;
+    static UIImage *thumb;
+    if (!thumb || thumbSize != knob) {
+        thumbSize = knob;
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(knob, knob)];
+        thumb = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+            [[UIColor whiteColor] setFill];
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, knob, knob)] fill];
+        }];
+    }
+    [self.volume setThumbImage:thumb forState:UIControlStateNormal];
+    [self.volume setThumbImage:thumb forState:UIControlStateHighlighted];
+    self.volume.frame = CGRectMake(w * 0.227, h * 0.917 - 18, w * 0.532, 36);
+
+    UIImageSymbolConfiguration *small = [UIImageSymbolConfiguration configurationWithPointSize:w * 0.042];
+    self.low.image = [UIImage systemImageNamed:@"speaker.fill" withConfiguration:small];
+    self.high.image = [UIImage systemImageNamed:@"speaker.wave.3.fill" withConfiguration:small];
+    self.low.frame = CGRectMake(w * 0.131 - 20, h * 0.917 - 15, 40, 30);
+    self.high.frame = CGRectMake(w * 0.869 - 20, h * 0.917 - 15, 40, 30);
+}
+
+@end
+
+// ---------------------------------------------------------------- Player
+
+static char CCOverlayKey;
+static char CCShiftKey;
+static char CCLabelKey;
+
+static void CCSetButton(UIView *button, CGFloat dx, CGFloat scale) {
+    if (!button) return;
+    CATransform3D t = CATransform3DScale(CATransform3DMakeTranslation(dx, 0, 0), scale, scale, 1.0);
+    if (!CATransform3DEqualToTransform(button.layer.sublayerTransform, t)) button.layer.sublayerTransform = t;
+    objc_setAssociatedObject(button, &CCShiftKey, fabs(dx) > 0.5 ? @(dx) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// Moves the drawing rather than the frame: iOS keeps resetting button frames.
+static void CCTransport(MRUNowPlayingTransportControlsView *controls, UIView *root, CGFloat leftX, CGFloat rightX,
+                        CGFloat centerScale, CGFloat sideScale) {
+    if (!controls) return;
+    CGFloat width = root.bounds.size.width;
+    NSArray *fractions = @[@(leftX), @0.5, @(rightX)];
+    NSArray *buttons = @[[controls leftButton] ?: (id)[NSNull null], [controls centerButton] ?: (id)[NSNull null],
+                         [controls rightButton] ?: (id)[NSNull null]];
+    for (NSUInteger i = 0; i < 3; i++) {
+        UIView *button = buttons[i];
+        if ((id)button == [NSNull null] || !button.superview) continue;
+        CGFloat column = [root convertPoint:button.center fromView:button.superview].x;
+        CGFloat dx = leftX > 0 ? width * [fractions[i] doubleValue] - column : 0;
+        CCSetButton(button, dx, i == 1 ? centerScale : sideScale);
+    }
+}
+
+static UILabel *CCMiniTitle(UIView *root) {
+    UILabel *label = objc_getAssociatedObject(root, &CCLabelKey);
+    if (!label) {
+        label = [UILabel new];
+        label.text = CCRussian() ? @"Музыка" : @"Music";
+        label.textColor = [UIColor whiteColor];
+        label.textAlignment = NSTextAlignmentCenter;
+        label.userInteractionEnabled = NO;
+        objc_setAssociatedObject(root, &CCLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (label.superview != root) [root addSubview:label];
+    return label;
+}
+
+static void CCCompact(MRUNowPlayingView *player, UIView *root) {
+    CGSize s = root.bounds.size;
+    CC12Overlay *overlay = objc_getAssociatedObject(player, &CCOverlayKey);
+    overlay.hidden = YES;
+    MRUNowPlayingHeaderView *header = [player headerView];
+    CCMask([header routingButton], true);
+    CCMask([[player transportControlsView] routingButton], true);
+    CCMask([player artworkView], true);
+    CCMask([player timeControlsView], true);
+    CCMask([player volumeControlsView], true);
+
+    bool idle = CCIsIdle(player);
+    UILabel *title = CCMiniTitle(root);
+    title.hidden = !idle;
+    title.font = [UIFont systemFontOfSize:s.width * 0.105 weight:UIFontWeightSemibold];
+    CCPlace(title, CGRectMake(8, s.height * 0.275 - s.height * 0.07, s.width - 16, s.height * 0.14), root);
+    UIView *labels = [header labelView];
+    CCMask(labels, idle);
+    if (labels && !idle) CCSetCenterY(labels, root, s.height * 0.275);
+
+    MRUNowPlayingTransportControlsView *transport = [player transportControlsView];
+    CCSetCenterY(transport, root, s.height * 0.72);
+    CCTransport(transport, root, 0.17, 0.83, 1.34, 1.17);
+}
+
+static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
+    CGFloat w = player.bounds.size.width, h = player.bounds.size.height;
+    UILabel *mini = objc_getAssociatedObject(root, &CCLabelKey);
+    mini.hidden = YES;
+
+    CC12Overlay *overlay = objc_getAssociatedObject(player, &CCOverlayKey);
+    if (!overlay) {
+        overlay = [[CC12Overlay alloc] initWithFrame:player.bounds];
+        overlay.player = player;
+        objc_setAssociatedObject(player, &CCOverlayKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (overlay.superview != player) [player addSubview:overlay];
+    else if (player.subviews.lastObject != overlay) [player bringSubviewToFront:overlay];
+    overlay.hidden = NO;
+    if (!CGRectEqualToRect(overlay.frame, player.bounds)) overlay.frame = player.bounds;
+
+    bool idle = CCIsIdle(player);
+    overlay.routeLabel.hidden = !idle;
+    overlay.titleLabel.hidden = !idle;
+
+    UIView *artwork = [player artworkView];
+    CCMask(artwork, false);
+    CCPlace(artwork, CGRectMake(w * 0.083, h * 0.063, w * 0.209, w * 0.209), player);
+
+    MRUNowPlayingHeaderView *header = [player headerView];
+    CCMask([header routingButton], true);
+    CCMask([[player transportControlsView] routingButton], true);
+    if ([root respondsToSelector:@selector(routingButton)]) CCMask([(MRUControlCenterView *)root routingButton], true);
+    UIView *labels = [header labelView];
+    CCMask(labels, idle);
+    CGRect text = CGRectMake(w * 0.334, h * 0.063, w * 0.43, h * 0.159);
+    CCPlace(header, text, player);
+    CCPlace(labels, text, player);
+
+    MRUNowPlayingTimeControlsView *time = [player timeControlsView];
+    bool noTime = !time || time.hidden || time.alpha < 0.01 || time.bounds.size.height < 1;
+    CCMask(time, idle);
+    overlay.progressLine.hidden = !(idle || noTime);
+    if (time && !idle) {
+        CCPlace(time, CGRectMake(w * 0.096, h * 0.33, w * 0.82, h * 0.13), player);
+        [time layoutIfNeeded];
+        UIView *slider = [time slider];
+        if (slider.superview) {
+            CGFloat y = [player convertPoint:slider.center fromView:slider.superview].y;
+            CGFloat now = [player convertPoint:time.center fromView:time.superview].y;
+            CCSetCenterY(time, player, now + h * 0.357 - y);
+        }
+    }
+
+    MRUNowPlayingTransportControlsView *transport = [player transportControlsView];
+    CCMask(transport, false);
+    CCPlace(transport, CGRectMake(0, h * 0.629 - h * 0.08, w, h * 0.16), player);
+    [transport layoutIfNeeded];
+    CCTransport(transport, player, 0.253, 0.746, 1.15, 1.1);
+
+    MRUNowPlayingVolumeControlsView *volume = [player volumeControlsView];
+    CCMask(volume, true);
+    UISlider *real = [volume slider];
+    if (real && !overlay.volume.tracking) overlay.volume.value = real.value;
+}
+
+static void CCApply(UIView *root) {
+    // Laying out a moved view calls back into this function.
+    static bool applying;
+    if (applying || !root || !root.window) return;
+    applying = true;
+    CGSize s = root.bounds.size;
+    bool compact = s.width > 100 && s.width < 210 && fabs(s.width - s.height) < 30;
+    bool expanded = s.width >= 250 && s.height >= 250;
+    Class playing = NSClassFromString(@"MRUNowPlayingView");
+    __block bool found = false;
+    CCWalk(root, ^(UIView *view) {
+        if ([view isKindOfClass:playing] && view.bounds.size.width > 0) {
+            if (compact) CCCompact((MRUNowPlayingView *)view, root);
+            else if (expanded && view.bounds.size.height >= 250) CCExpanded((MRUNowPlayingView *)view, root);
+            else {
+                CC12Overlay *overlay = objc_getAssociatedObject(view, &CCOverlayKey);
+                overlay.hidden = YES;
+            }
+            found = true;
+        } else if ([view isKindOfClass:NSClassFromString(@"MRUControlCenterRouteButton")]) {
+            CCMask(view, compact || expanded);
+        }
+    });
+    if (found && compact) CCDump(root, @"compact");
+    if (found && expanded) CCDump(root, @"expanded");
+    applying = false;
+}
+
+static void CCRefresh(UIView *view) {
+    static char pendingKey;
+    UIView *root = CCAncestor(view, @"MRUControlCenterView");
+    if (!root) return;
+    CCApply(root);
+    if (objc_getAssociatedObject(root, &pendingKey)) return;
+    objc_setAssociatedObject(root, &pendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIView *weakRoot = root;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *strongRoot = weakRoot;
+        if (!strongRoot) return;
+        CCApply(strongRoot);
+        objc_setAssociatedObject(strongRoot, &pendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    });
+}
+
+%group Player
+%hook MRUControlCenterViewController
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    CCRefresh(self.view);
+}
+- (void)didTransitionToExpandedContentMode:(bool)expanded {
+    %orig;
+    CCRefresh(self.view);
+}
+%end
+
+%hook MRUControlCenterView
+- (void)layoutSubviews {
+    %orig;
+    CCRefresh(self);
+}
+%end
+
+%hook MRUNowPlayingView
+- (void)layoutSubviews {
+    %orig;
+    CCRefresh(self);
+}
+%end
+
+%hook MRUNowPlayingHeaderView
+- (void)layoutSubviews {
+    %orig;
+    CCRefresh(self);
+}
+%end
+
+%hook MRUNowPlayingLabelView
+- (void)updateVisibility {
+    %orig;
+    CCRefresh((UIView *)self);
+}
+%end
+
+%hook MRUNowPlayingVolumeControlsView
+- (void)updateVolumeAnimated:(bool)animated {
+    %orig;
+    CCRefresh(self);
+}
+%end
+
+%hook MRUNowPlayingTransportControlsView
+- (void)layoutSubviews {
+    %orig;
+    CCRefresh(self);
+}
+// Moved buttons must be tappable where they are drawn.
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.userInteractionEnabled && !self.hidden) {
+        for (UIView *button in @[[self leftButton] ?: self, [self centerButton] ?: self, [self rightButton] ?: self]) {
+            NSNumber *dx = objc_getAssociatedObject(button, &CCShiftKey);
+            if (dx && !button.hidden && button.userInteractionEnabled &&
+                CGRectContainsPoint(CGRectOffset(button.frame, dx.doubleValue, 0), point)) return button;
+        }
+    }
+    return %orig;
+}
+%end
+
+%hook MRUControlCenterRouteButton
+- (void)layoutSubviews {
+    %orig;
+    CCRefresh(self);
+}
+%end
+%end
+
+// ---------------------------------------------------------------- Focus <-> Screen Mirroring
+
+static NSString *const CCFocusID = @"com.apple.FocusUIModule";
+static NSString *const CCMirrorID = @"com.apple.mediaremote.controlcenter.airplaymirroring";
+
+static bool CCIsModule(id controller, NSString *identifier, UIView *view) {
+    NSDictionary *containers = CCIvar(controller, "_moduleContainerViewByIdentifier");
+    NSDictionary *controllers = CCIvar(controller, "_moduleViewControllerByIdentifier");
+    if (containers[identifier] == view) return true;
+    UIViewController *module = controllers[identifier];
+    return module.isViewLoaded && module.view == view;
+}
+
+static UIView *CCModuleView(id controller, NSString *identifier) {
+    NSDictionary *containers = CCIvar(controller, "_moduleContainerViewByIdentifier");
+    id view = containers[identifier];
+    if ([view isKindOfClass:[UIView class]]) return view;
+    NSDictionary *controllers = CCIvar(controller, "_moduleViewControllerByIdentifier");
+    UIViewController *module = controllers[identifier];
+    return module.isViewLoaded ? module.view : nil;
+}
+
+%group Grid
+%hook CCUIModuleCollectionViewController
+- (CCRect)layoutView:(id)layoutView layoutRectForSubview:(UIView *)subview {
+    UIView *focus = CCModuleView(self, CCFocusID);
+    UIView *mirror = CCModuleView(self, CCMirrorID);
+    if (focus && mirror) {
+        if (CCIsModule(self, CCFocusID, subview)) return %orig(layoutView, mirror);
+        if (CCIsModule(self, CCMirrorID, subview)) return %orig(layoutView, focus);
+    }
+    return %orig;
+}
+%end
+%end
+
+// The Focus module is now a small square: moon only, in the middle.
+static void CCFocus(UIControl *control) {
+    if (!CCAncestor(control, @"CCUIContentModuleContentContainerView")) return;
+    CGSize s = control.bounds.size;
+    bool square = s.width > 40 && s.width < 100 && fabs(s.width - s.height) < 12;
+    for (NSString *name in @[@"_activityTitleLabel", @"_detailLabel", @"_optionsButton"]) {
+        CCMask(CCIvar(control, name.UTF8String), square);
+    }
+    if (!square) return;
+    for (NSString *name in @[@"_activityIconImageView", @"_activityIconPackageView"]) {
+        UIView *icon = CCIvar(control, name.UTF8String);
+        if (!icon.superview) continue;
+        CGPoint middle = CGPointMake(CGRectGetMidX(control.bounds), CGRectGetMidY(control.bounds));
+        CGPoint p = [icon.superview convertPoint:middle fromView:control];
+        if (fabs(p.x - icon.center.x) > 0.5 || fabs(p.y - icon.center.y) > 0.5) icon.center = p;
+    }
+}
+
+%group Focus
+%hook FCUIActivityControl
+- (void)layoutSubviews {
+    %orig;
+    CCFocus(self);
+    __weak UIControl *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIControl *strongSelf = weakSelf;
+        if (strongSelf) CCFocus(strongSelf);
+    });
+}
+%end
+%end
+
+// The Screen Mirroring module is now wide: glyph on the left, two-line caption.
+static void CCMirror(MRUMirroringViewController *controller) {
+    static char key;
+    if (!controller.isViewLoaded) return;
+    UIView *view = controller.view;
+    UIView *button = [controller buttonView];
+    CGSize s = view.bounds.size;
+    bool wide = ![controller isExpanded] && s.height > 40 && s.height < 100 && s.width > s.height * 1.6;
+    UILabel *label = objc_getAssociatedObject(controller, &key);
+    CGFloat dx = wide ? s.height / 2 - s.width / 2 : 0;
+    bool changed = wide || label != nil;
+    if (changed) {
+        for (NSString *name in @[@"_glyphImageView", @"_glyphPackageView"]) {
+            UIView *glyph = CCIvar(button, name.UTF8String);
+            CGAffineTransform t = glyph.transform;
+            if (glyph && fabs(t.tx - dx) > 0.5) {
+                t.tx = dx;
+                glyph.transform = t;
+            }
+        }
+    }
+    if (!wide) {
+        label.hidden = YES;
+        return;
+    }
+    if (!label) {
+        label = [UILabel new];
+        label.numberOfLines = 2;
+        label.textColor = [UIColor whiteColor];
+        label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        label.adjustsFontSizeToFitWidth = YES;
+        label.minimumScaleFactor = 0.7;
+        label.userInteractionEnabled = NO;
+        objc_setAssociatedObject(controller, &key, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    NSString *title = controller.title.length ? controller.title : (CCRussian() ? @"Повтор экрана" : @"Screen Mirroring");
+    NSRange space = [title rangeOfString:@" "];
+    if (space.location != NSNotFound) title = [title stringByReplacingCharactersInRange:space withString:@"\n"];
+    label.text = title;
+    label.hidden = NO;
+    if (label.superview != view) [view addSubview:label];
+    CGFloat x = s.height * 0.88;
+    label.frame = CGRectMake(x, 0, s.width - x - 6, s.height);
+}
+
+%group Mirroring
+%hook MRUMirroringViewController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    CCMirror(self);
+}
+- (void)willTransitionToExpandedContentMode:(bool)expanded {
+    %orig;
+    if (expanded) {
+        UIView *button = [self buttonView];
+        for (NSString *name in @[@"_glyphImageView", @"_glyphPackageView"]) {
+            UIView *glyph = CCIvar(button, name.UTF8String);
+            CGAffineTransform t = glyph.transform;
+            t.tx = 0;
+            glyph.transform = t;
+        }
+        for (UIView *child in self.view.subviews) {
+            if ([child isKindOfClass:[UILabel class]] && ((UILabel *)child).numberOfLines == 2) child.hidden = YES;
+        }
+    }
+}
+%end
+%end
+
+// ---------------------------------------------------------------- iOS 12 camera glyph
+
+static UIImage *CCCameraImage(void) {
+    static UIImage *image;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // Drawn in the units measured from the iOS 12 screenshot (365 x 271).
+        CGFloat scale = 34.0 / 365.0;
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(34, 271 * scale)];
+        image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+            CGContextRef c = context.CGContext;
+            CGContextScaleCTM(c, scale, scale);
+            [[UIColor whiteColor] setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 45, 365, 226) cornerRadius:24] fill];
+            UIBezierPath *hump = [UIBezierPath bezierPath];
+            [hump moveToPoint:CGPointMake(94, 50)];
+            [hump addCurveToPoint:CGPointMake(130, 0) controlPoint1:CGPointMake(112, 40) controlPoint2:CGPointMake(108, 0)];
+            [hump addLineToPoint:CGPointMake(244, 0)];
+            [hump addCurveToPoint:CGPointMake(280, 50) controlPoint1:CGPointMake(266, 0) controlPoint2:CGPointMake(262, 40)];
+            [hump closePath];
+            [hump fill];
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(34, 20, 37, 19) cornerRadius:4] fill];
+            CGContextSetBlendMode(c, kCGBlendModeClear);
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(103, 72, 160, 160)] fill];
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(278, 72, 27, 27)] fill];
+            CGContextSetBlendMode(c, kCGBlendModeNormal);
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(116, 85, 134, 134)] fill];
+        }];
+        image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    });
+    return image;
+}
+
+static bool CCIsCamera(UIViewController *controller) {
+    for (UIViewController *c = controller; c; c = c.parentViewController) {
+        if ([c respondsToSelector:@selector(moduleIdentifier)]) {
+            NSString *identifier = [c valueForKey:@"moduleIdentifier"];
+            return [identifier.lowercaseString containsString:@"camera"];
+        }
+    }
+    return false;
+}
+
+%group Camera
+%hook CCUIButtonModuleViewController
+- (void)viewWillLayoutSubviews {
+    %orig;
+    if (!CCIsCamera(self)) return;
+    UIImage *camera = CCCameraImage();
+    if ([self glyphImage] == camera && ![self glyphPackageDescription]) return;
+    [self setGlyphPackageDescription:nil];
+    [self setGlyphImage:camera];
+    [self setSelectedGlyphImage:camera];
+}
+%end
+%end
+
+// ----------------------------------------------------------------
+
+%ctor {
+    if ([[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) {
+        // Control Center sliders use the fluid interaction too; hooking it there made them jerky.
+        dlopen("/System/Library/PrivateFrameworks/ControlCenterUIKit.framework/ControlCenterUIKit", RTLD_NOW);
+        dlopen("/System/Library/PrivateFrameworks/ControlCenterUI.framework/ControlCenterUI", RTLD_NOW);
+        dlopen("/System/Library/PrivateFrameworks/MediaControls.framework/MediaControls", RTLD_NOW);
+        dlopen("/System/Library/PrivateFrameworks/FocusUI.framework/FocusUI", RTLD_NOW);
+        %init(Sliders);
+        %init(Player);
+        %init(Grid);
+        %init(Focus);
+        %init(Mirroring);
+        %init(Camera);
+    } else {
+        %init(Fluid);
+    }
+}
