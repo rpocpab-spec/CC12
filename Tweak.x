@@ -466,6 +466,7 @@ static void CCRound(UIView *artwork, CGFloat radius) {
 }
 
 static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
+    if (player.superview == root) CCPlace(player, root.bounds, root);
     CGFloat w = player.bounds.size.width, h = player.bounds.size.height;
     UILabel *mini = objc_getAssociatedObject(root, &CCLabelKey);
     mini.hidden = YES;
@@ -529,12 +530,39 @@ static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
     if (real && !overlay.volume.tracking) overlay.volume.value = real.value;
 }
 
+// iOS 17 can open the card shorter than asked, which squeezes the whole layout.
+// Grows the root and every view around it that shares its size, keeping centres.
+static void CCGrowCard(UIView *root) {
+    CGSize old = root.bounds.size;
+    if (fabs(old.width - CCCardWidth) > 8 || old.height > CCCardHeight - 0.5) return;
+    bool (^same)(UIView *) = ^bool(UIView *view) {
+        return fabs(view.bounds.size.width - old.width) < 1 && fabs(view.bounds.size.height - old.height) < 1;
+    };
+    UIView *top = root;
+    while (top.superview && same(top.superview)) top = top.superview;
+    NSMutableArray *views = [NSMutableArray array];
+    CCWalk(top, ^(UIView *view) {
+        if (same(view)) [views addObject:view];
+    });
+    for (UIView *view in views) {
+        // A child may already have followed its parent through autoresizing.
+        CGRect b = view.bounds;
+        b.size.height = CCCardHeight;
+        view.bounds = b;
+        if (view != top) view.center = CGPointMake(view.center.x, CCCardHeight / 2);
+    }
+}
+
 static void CCApply(UIView *root) {
     // Laying out a moved view calls back into this function.
     static bool applying;
     if (applying || !root || !root.window) return;
     applying = true;
     CGSize s = root.bounds.size;
+    if (s.width >= 250 && s.height >= 250) {
+        CCGrowCard(root);
+        s = root.bounds.size;
+    }
     bool compact = s.width > 100 && s.width < 210 && fabs(s.width - s.height) < 30;
     bool expanded = s.width >= 250 && s.height >= 250;
     Class playing = NSClassFromString(@"MRUNowPlayingView");
@@ -699,37 +727,88 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
     return nil;
 }
 
-// Writes the system icon's layer states once, to see which animations it has.
-static void CCDumpLayer(CALayer *layer, int depth, NSMutableString *out) {
-    id states = [layer valueForKey:@"states"];
-    [out appendFormat:@"%*s%@ '%@' states=%@\n", depth * 2, "", NSStringFromClass([layer class]), layer.name,
-        [states isKindOfClass:[NSArray class]] ? [[states valueForKey:@"name"] componentsJoinedByString:@","] : @"-"];
-    for (CALayer *child in layer.sublayers) CCDumpLayer(child, depth + 1, out);
+// The crescent measured from an iOS 12 screenshot: a disc with a second disc cut
+// out of it. On a toggle the cut slides over the disc until nothing is left, then
+// slides back while the moon takes its new colour.
+@interface CC12Moon : UIView
+@property (nonatomic, strong) CAShapeLayer *disc;
+@property (nonatomic, strong) CAShapeLayer *cut;
+- (void)setColour:(UIColor *)colour animated:(bool)animated;
+@end
+
+@implementation CC12Moon
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.userInteractionEnabled = NO;
+    _disc = [CAShapeLayer layer];
+    _disc.fillColor = [UIColor whiteColor].CGColor;
+    _cut = [CAShapeLayer layer];
+    _cut.fillRule = kCAFillRuleEvenOdd;
+    _disc.mask = _cut;
+    [self.layer addSublayer:_disc];
+    return self;
 }
 
-static void CCDumpIcon(UIView *icon) {
-    static bool done;
-    if (done || !icon) return;
-    done = true;
-    NSMutableString *out = [NSMutableString stringWithFormat:@"%@ %@\n", NSStringFromClass([icon class]),
-        NSStringFromCGRect(icon.bounds)];
-    CCDumpLayer(icon.layer, 0, out);
-    [out writeToFile:@"/var/mobile/Documents/CC12-moon.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+// Everything outside a circle; both ends of the animation share this structure.
+- (UIBezierPath *)pathCuttingX:(CGFloat)dx y:(CGFloat)dy radius:(CGFloat)r {
+    CGFloat R = self.bounds.size.width / 2;
+    UIBezierPath *path = [UIBezierPath bezierPathWithRect:CGRectInset(self.bounds, -R * 3, -R * 3)];
+    [path appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(R + dx * R - r * R, R + dy * R - r * R,
+                                                                       2 * r * R, 2 * r * R)]];
+    return path;
 }
 
-// The iOS 12 button: a plain moon, white tile with a coloured moon when on.
+- (UIBezierPath *)crescent {
+    return [self pathCuttingX:0.46 y:-0.455 radius:0.92];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.disc.frame = self.bounds;
+    self.cut.frame = self.bounds;
+    self.disc.path = [UIBezierPath bezierPathWithOvalInRect:self.bounds].CGPath;
+    self.cut.path = [self crescent].CGPath;
+    [CATransaction commit];
+}
+
+- (void)setColour:(UIColor *)colour animated:(bool)animated {
+    CGColorRef old = self.disc.fillColor;
+    if (animated) {
+        CAKeyframeAnimation *fill = [CAKeyframeAnimation animationWithKeyPath:@"fillColor"];
+        fill.values = @[(__bridge id)old, (__bridge id)colour.CGColor];
+        fill.keyTimes = @[@0.0, @0.5, @1.0];
+        fill.calculationMode = kCAAnimationDiscrete;
+        fill.duration = 0.37;
+        [self.disc addAnimation:fill forKey:@"colour"];
+
+        id rest = (__bridge id)[self crescent].CGPath;
+        id gone = (__bridge id)[self pathCuttingX:0 y:0 radius:1.1].CGPath;
+        CAKeyframeAnimation *wipe = [CAKeyframeAnimation animationWithKeyPath:@"path"];
+        wipe.values = @[rest, gone, gone, rest];
+        wipe.keyTimes = @[@0.0, @0.43, @0.57, @1.0];
+        wipe.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn],
+                                 [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear],
+                                 [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]];
+        wipe.duration = 0.37;
+        [self.cut addAnimation:wipe forKey:@"wipe"];
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.disc.fillColor = colour.CGColor;
+    [CATransaction commit];
+}
+
+@end
+
+// The iOS 12 button: a moon, white tile with a coloured moon when on.
 @interface CC12FocusTile : UIControl
 @property (nonatomic, weak) FCUIActivityControl *activity;
-@property (nonatomic, strong) UIImageView *moon;
+@property (nonatomic, strong) CC12Moon *moon;
 @property (nonatomic, strong) NSNumber *active;
 @property (nonatomic, strong) UIVisualEffectView *platter;
-// The system's own icon, borrowed so that it keeps its animation.
-@property (nonatomic, strong) UIView *ink;
-@property (nonatomic, strong) UIView *icon;
-@property (nonatomic, weak) UIView *home;
-@property (nonatomic) CGRect homeFrame;
-- (void)borrowIcon;
-- (void)returnIcon;
 @end
 
 @implementation CC12FocusTile
@@ -743,16 +822,8 @@ static void CCDumpIcon(UIView *icon) {
     _platter = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
     _platter.userInteractionEnabled = NO;
     [self addSubview:_platter];
-    UIImageSymbolConfiguration *size = [UIImageSymbolConfiguration configurationWithPointSize:28 weight:UIImageSymbolWeightRegular];
-    _moon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"moon.fill" withConfiguration:size]];
-    _moon.tintColor = [UIColor whiteColor];
-    _moon.contentMode = UIViewContentModeCenter;
+    _moon = [[CC12Moon alloc] initWithFrame:CGRectZero];
     [self addSubview:_moon];
-    // A coloured view shaped by the system icon: its colour is ours, its motion the system's.
-    _ink = [UIView new];
-    _ink.userInteractionEnabled = NO;
-    _ink.backgroundColor = [UIColor whiteColor];
-    [self addSubview:_ink];
     [self addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
     return self;
 }
@@ -760,45 +831,10 @@ static void CCDumpIcon(UIView *icon) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     self.platter.frame = self.bounds;
-    self.moon.bounds = self.bounds;
+    // 25 pt across on the screenshot.
+    CGFloat d = round(self.bounds.size.width * 0.37);
+    self.moon.bounds = CGRectMake(0, 0, d, d);
     self.moon.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
-    self.ink.frame = self.bounds;
-    self.icon.center = self.moon.center;
-}
-
-- (void)borrowIcon {
-    UIView *icon = CCIvar(self.activity, "_activityIconPackageView");
-    if (!icon) icon = CCIvar(self.activity, "_activityIconImageView");
-    if (self.icon && self.icon != icon) [self returnIcon];
-    self.moon.hidden = icon != nil;
-    self.ink.hidden = icon == nil;
-    if (!icon) return;
-    if (icon.superview && icon.superview != self.ink) {
-        self.home = icon.superview;
-        self.homeFrame = icon.frame;
-        [icon removeFromSuperview];
-        self.ink.maskView = nil;
-    }
-    self.icon = icon;
-    if (self.ink.maskView != icon) self.ink.maskView = icon;
-    icon.hidden = NO;
-    icon.alpha = 1.0;
-    icon.transform = CGAffineTransformIdentity;
-    CGRect bounds = CGRectMake(0, 0, 36, 36);
-    if (!CGRectEqualToRect(icon.bounds, bounds)) icon.bounds = bounds;
-    self.ink.frame = self.bounds;
-    icon.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
-    CCDumpIcon(icon);
-}
-
-- (void)returnIcon {
-    UIView *icon = self.icon;
-    if (!icon) return;
-    self.ink.maskView = nil;
-    self.icon = nil;
-    [self.home addSubview:icon];
-    icon.frame = self.homeFrame;
-    [self.activity setNeedsLayout];
 }
 
 - (void)setHighlighted:(BOOL)highlighted {
@@ -812,12 +848,12 @@ static void CCDumpIcon(UIView *icon) {
     if (self.active && self.active.boolValue == on) return;
     bool animate = self.active != nil;
     self.active = @(on);
+    UIColor *colour = on ? [UIColor colorWithRed:0.40 green:0.37 blue:0.87 alpha:1.0] : [UIColor whiteColor];
+    [self layoutIfNeeded];
+    [self.moon setColour:colour animated:animate];
     void (^colors)(void) = ^{
         self.platter.alpha = on ? 0.0 : 1.0;
         self.backgroundColor = on ? [UIColor colorWithWhite:1.0 alpha:0.95] : [UIColor clearColor];
-        UIColor *colour = on ? [UIColor colorWithRed:0.39 green:0.35 blue:0.85 alpha:1.0] : [UIColor whiteColor];
-        self.moon.tintColor = colour;
-        self.ink.backgroundColor = colour;
     };
     if (animate) {
         [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionAllowUserInteraction animations:colors completion:nil];
@@ -862,7 +898,6 @@ static void CCFocus(CCUIContentModuleContainerViewController *module) {
         objc_setAssociatedObject(module, &key, tile, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (!tile) return;
-    if (!small) [tile returnIcon];
     CCMask(content, small);
     // A tap must switch Focus, not open the list; holding still opens it.
     [module tapRecognizer].enabled = !small;
@@ -873,7 +908,6 @@ static void CCFocus(CCUIContentModuleContainerViewController *module) {
     if (tile.superview != host) [host addSubview:tile];
     else if (host.subviews.lastObject != tile) [host bringSubviewToFront:tile];
     if (!CGRectEqualToRect(tile.frame, host.bounds)) tile.frame = host.bounds;
-    [tile borrowIcon];
     [tile show:activity.selected];
     CCDump(host, @"focus");
 }
@@ -885,6 +919,30 @@ static void CCConceal(UIView *view, bool hide) {
     if (hide == hidden) return;
     view.layer.mask = hide ? [CALayer layer] : nil;
     objc_setAssociatedObject(view, &key, hide ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// Two screens, measured from the iOS 12 screenshot (38 x 26 pt).
+static UIImage *CCMirrorImage(void) {
+    static UIImage *image;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(38, 26)];
+        image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+            CGContextRef c = context.CGContext;
+            [[UIColor whiteColor] setStroke];
+            UIBezierPath *back = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(1, 1, 24, 16) cornerRadius:1.6];
+            back.lineWidth = 2;
+            [back stroke];
+            CGContextSetBlendMode(c, kCGBlendModeClear);
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(10, 6, 30, 22) cornerRadius:4] fill];
+            CGContextSetBlendMode(c, kCGBlendModeNormal);
+            UIBezierPath *front = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(13, 9, 24, 16) cornerRadius:1.6];
+            front.lineWidth = 2;
+            [front stroke];
+        }];
+        image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    });
+    return image;
 }
 
 // The wide tile: glyph on the left, two-line caption beside it.
@@ -900,8 +958,7 @@ static void CCConceal(UIView *view, bool hide) {
     self.userInteractionEnabled = NO;
     self.layer.cornerRadius = 19;
     self.layer.cornerCurve = kCACornerCurveContinuous;
-    UIImageSymbolConfiguration *size = [UIImageSymbolConfiguration configurationWithPointSize:26 weight:UIImageSymbolWeightRegular];
-    _glyph = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"rectangle.on.rectangle" withConfiguration:size]];
+    _glyph = [[UIImageView alloc] initWithImage:CCMirrorImage()];
     _glyph.contentMode = UIViewContentModeCenter;
     _caption = [UILabel new];
     _caption.numberOfLines = 2;
@@ -917,8 +974,8 @@ static void CCConceal(UIView *view, bool hide) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
-    self.glyph.frame = CGRectMake(0, 0, w * 0.48, h);
-    self.caption.frame = CGRectMake(w * 0.48, 0, w * 0.52 - 6, h);
+    self.glyph.frame = CGRectMake(0, 0, w * 0.49, h);
+    self.caption.frame = CGRectMake(w * 0.455, 0, w * 0.545 - 6, h);
 }
 
 @end
@@ -1066,11 +1123,45 @@ static UIImage *CCCameraImage(void) {
     return image;
 }
 
-static bool CCIsCamera(UIViewController *controller) {
+// The iOS 12 flashlight is slimmer than the iOS 17 one (13 x 34 pt on the screenshot).
+static UIImage *CCDrawFlashlight(bool on) {
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(13, 34)];
+    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        CGContextRef c = context.CGContext;
+        [[UIColor whiteColor] setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, 13, 2) cornerRadius:0.8] fill];
+        UIBezierPath *body = [UIBezierPath bezierPath];
+        [body moveToPoint:CGPointMake(0, 3.2)];
+        [body addLineToPoint:CGPointMake(13, 3.2)];
+        [body addLineToPoint:CGPointMake(13, 5.4)];
+        [body addCurveToPoint:CGPointMake(9.9, 11.5) controlPoint1:CGPointMake(13, 7.8) controlPoint2:CGPointMake(9.9, 8.6)];
+        [body addLineToPoint:CGPointMake(9.9, 32)];
+        [body addQuadCurveToPoint:CGPointMake(7.9, 34) controlPoint:CGPointMake(9.9, 34)];
+        [body addLineToPoint:CGPointMake(5.1, 34)];
+        [body addQuadCurveToPoint:CGPointMake(3.1, 32) controlPoint:CGPointMake(3.1, 34)];
+        [body addLineToPoint:CGPointMake(3.1, 11.5)];
+        [body addCurveToPoint:CGPointMake(0, 5.4) controlPoint1:CGPointMake(3.1, 8.6) controlPoint2:CGPointMake(0, 7.8)];
+        [body closePath];
+        [body fill];
+        CGContextSetBlendMode(c, kCGBlendModeClear);
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(4.25, 13.2, 4.5, 7.5) cornerRadius:2.25] fill];
+        CGContextSetBlendMode(c, kCGBlendModeNormal);
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(4.9, on ? 13.85 : 16.85, 3.2, 3.2)] fill];
+    }];
+    return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static UIImage *CCFlashlightImage(bool on) {
+    static UIImage *images[2];
+    if (!images[on]) images[on] = CCDrawFlashlight(on);
+    return images[on];
+}
+
+static bool CCIsModuleNamed(UIViewController *controller, NSString *name) {
     for (UIViewController *c = controller; c; c = c.parentViewController) {
         if ([c respondsToSelector:@selector(moduleIdentifier)]) {
             NSString *identifier = [c valueForKey:@"moduleIdentifier"];
-            return [identifier.lowercaseString containsString:@"camera"];
+            return [identifier.lowercaseString containsString:name];
         }
     }
     return false;
@@ -1080,12 +1171,18 @@ static bool CCIsCamera(UIViewController *controller) {
 %hook CCUIButtonModuleViewController
 - (void)viewWillLayoutSubviews {
     %orig;
-    if (!CCIsCamera(self)) return;
-    UIImage *camera = CCCameraImage();
-    if ([self glyphImage] == camera && ![self glyphPackageDescription]) return;
+    UIImage *normal = nil, *selected = nil;
+    if (CCIsModuleNamed(self, @"camera")) {
+        normal = selected = CCCameraImage();
+    } else if (CCIsModuleNamed(self, @"flashlight")) {
+        normal = CCFlashlightImage(false);
+        selected = CCFlashlightImage(true);
+    }
+    if (!normal) return;
+    if ([self glyphImage] == normal && ![self glyphPackageDescription]) return;
     [self setGlyphPackageDescription:nil];
-    [self setGlyphImage:camera];
-    [self setSelectedGlyphImage:camera];
+    [self setGlyphImage:normal];
+    [self setSelectedGlyphImage:selected];
 }
 %end
 %end
