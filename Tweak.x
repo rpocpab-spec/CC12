@@ -1637,6 +1637,8 @@ static UIView *CCModuleView(id controller, NSString *identifier) {
     return module.isViewLoaded ? module.view : nil;
 }
 
+static void CCDismissMenu(void);
+
 %group Grid
 %hook CCUIModuleCollectionViewController
 - (CCRect)layoutView:(id)layoutView layoutRectForSubview:(UIView *)subview {
@@ -1647,6 +1649,14 @@ static UIView *CCModuleView(id controller, NSString *identifier) {
         if (CCIsModule(self, CCMirrorID, subview)) return %orig(layoutView, focus);
     }
     return %orig;
+}
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    CCDismissMenu();
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    %orig;
+    CCDismissMenu();
 }
 %end
 %end
@@ -1660,6 +1670,8 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
     }
     return nil;
 }
+
+static void CCModuleRefresh(CCUIContentModuleContainerViewController *module);
 
 // The crescent measured from an iOS 12 screenshot: a disc with a second disc cut
 // out of it. On a toggle the cut slides over the disc until nothing is left, then
@@ -1745,8 +1757,326 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
 
 @end
 
+// ---------------------------------------------------------------- iOS 13 Do Not Disturb menu
+// Metrics of CCUIMenuModuleViewController in iOS 13.4.1: a 97 pt header (58 pt for the
+// glyph, 18 + 21 around the title), 52 pt rows and a 52 pt footer, Body text.
+
+@interface DNDModeAssertionLifetime : NSObject
++ (id)lifetimeForUserRequest;
++ (id)lifetimeWithDateInterval:(NSDateInterval *)interval;
++ (id)lifetimeWithCurrentLocation;
+@end
+@interface DNDModeAssertionDetails : NSObject
++ (id)userRequestedAssertionDetailsWithIdentifier:(NSString *)identifier modeIdentifier:(NSString *)mode lifetime:(id)lifetime;
+@end
+@interface DNDModeAssertionService : NSObject
++ (id)serviceForClientIdentifier:(NSString *)identifier;
+- (id)takeModeAssertionWithDetails:(id)details error:(NSError **)error;
+- (BOOL)invalidateAllActiveModeAssertionsWithError:(NSError **)error;
+- (id)activeModeAssertionWithError:(NSError **)error;
+@end
+
+static const CGFloat CCMenuHeader = 97.0;
+static const CGFloat CCMenuRow = 52.0;
+static const CGFloat CCMenuInset = 45.0;
+
+// What was picked here, so the row keeps its checkmark while Do Not Disturb stays on.
+static NSInteger CCDNDChoice = -1;
+
+static id CCDNDService(void) {
+    static id service;
+    if (!service) {
+        Class cls = NSClassFromString(@"DNDModeAssertionService");
+        service = [cls serviceForClientIdentifier:@"com.apple.donotdisturb.control-center.module"];
+    }
+    return service;
+}
+
+// Returns false when the system refused, so the menu can stay as it was.
+static bool CCDNDTake(id lifetime) {
+    Class cls = NSClassFromString(@"DNDModeAssertionDetails");
+    if (!lifetime || !cls) return false;
+    id details = [cls userRequestedAssertionDetailsWithIdentifier:@"com.apple.control-center.manual-toggle"
+                                                   modeIdentifier:@"com.apple.donotdisturb.mode.default"
+                                                         lifetime:lifetime];
+    NSError *error = nil;
+    id assertion = [CCDNDService() takeModeAssertionWithDetails:details error:&error];
+    if (!assertion) NSLog(@"[CC13] Do Not Disturb: %@", error);
+    return assertion != nil;
+}
+
+static NSDate *CCNextHour(NSInteger hour) {
+    NSDateComponents *match = [NSDateComponents new];
+    match.hour = hour;
+    match.minute = 0;
+    return [[NSCalendar currentCalendar] nextDateAfterDate:[NSDate date] matchingComponents:match
+                                                   options:NSCalendarMatchNextTime];
+}
+
+@interface CC13MenuRow : UIControl
+@property (nonatomic, strong) UILabel *label;
+@property (nonatomic, strong) UIImageView *check;
+@property (nonatomic, strong) UIView *line;
+@property (nonatomic) bool centred;
+@end
+
+@implementation CC13MenuRow
+- (instancetype)initWithTitle:(NSString *)title centred:(bool)centred {
+    if (!(self = [super initWithFrame:CGRectZero])) return nil;
+    _centred = centred;
+    _label = [UILabel new];
+    _label.text = title;
+    _label.font = [UIFont systemFontOfSize:17];
+    _label.textColor = [UIColor whiteColor];
+    _label.textAlignment = centred ? NSTextAlignmentCenter : NSTextAlignmentNatural;
+    _label.adjustsFontSizeToFitWidth = YES;
+    _label.minimumScaleFactor = 0.8;
+    UIImageSymbolConfiguration *size = [UIImageSymbolConfiguration configurationWithPointSize:15
+                                                                                      weight:UIImageSymbolWeightSemibold];
+    _check = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"checkmark" withConfiguration:size]];
+    _check.tintColor = [UIColor whiteColor];
+    _check.contentMode = UIViewContentModeCenter;
+    _check.hidden = YES;
+    _line = [UIView new];
+    _line.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.28];
+    _line.userInteractionEnabled = NO;
+    for (UIView *view in @[_label, _check, _line]) [self addSubview:view];
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height, px = 1.0 / [UIScreen mainScreen].scale;
+    CGFloat x = self.centred ? 16 : CCMenuInset;
+    self.label.frame = CGRectMake(x, 0, w - x - (self.centred ? 16 : CCMenuInset), h);
+    self.check.frame = CGRectMake(0, 0, CCMenuInset, h);
+    self.line.frame = CGRectMake(CCMenuInset, h - px, w - CCMenuInset, px);
+}
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    self.backgroundColor = highlighted ? [UIColor colorWithWhite:1.0 alpha:0.18] : [UIColor clearColor];
+}
+@end
+
+@interface CC13Menu : UIView
+@property (nonatomic, weak) UIView *source;
+@property (nonatomic, weak) UIView *modules;
+@property (nonatomic, weak) FCUIActivityControl *activity;
+@property (nonatomic, strong) UIVisualEffectView *card;
+@property (nonatomic, strong) CC12Moon *moon;
++ (void)showFrom:(UIView *)source activity:(FCUIActivityControl *)activity;
++ (void)dismissAnimated:(bool)animated;
+@end
+
+static __weak CC13Menu *CCMenuShown;
+
+@implementation CC13Menu
+
++ (void)showFrom:(UIView *)source activity:(FCUIActivityControl *)activity {
+    UIWindow *window = source.window;
+    if (!window || CCMenuShown) return;
+    UIView *host = window.rootViewController.view ?: window;
+    CC13Menu *menu = [[CC13Menu alloc] initWithFrame:host.bounds];
+    menu.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    menu.source = source;
+    menu.activity = activity;
+    Class collection = NSClassFromString(@"CCUIModuleCollectionViewController");
+    for (UIResponder *r = source; r; r = r.nextResponder) {
+        if ([r isKindOfClass:collection]) menu.modules = ((UIViewController *)r).view;
+    }
+    [menu build];
+    [host addSubview:menu];
+    CCMenuShown = menu;
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    [menu present];
+}
+
++ (void)dismissAnimated:(bool)animated {
+    [CCMenuShown dismiss:animated];
+}
+
+- (void)build {
+    bool ru = CCRussian();
+    NSError *error = nil;
+    bool on = self.activity.selected || [CCDNDService() activeModeAssertionWithError:&error] != nil;
+    if (!on) CCDNDChoice = -1;
+
+    NSInteger hour = [[NSCalendar currentCalendar] component:NSCalendarUnitHour fromDate:[NSDate date]];
+    NSString *later = hour >= 5 && hour < 18 ? (ru ? @"До вечера" : @"Until this evening")
+                                             : (ru ? @"До завтрашнего утра" : @"Until tomorrow morning");
+    NSMutableArray *titles = [NSMutableArray arrayWithObjects:ru ? @"На 1 час" : @"For 1 hour", later, nil];
+    Class location = NSClassFromString(@"CLLocationManager");
+    if ([location respondsToSelector:@selector(locationServicesEnabled)] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(location, @selector(locationServicesEnabled))) {
+        [titles addObject:ru ? @"Пока я не уйду отсюда" : @"Until I leave this location"];
+    }
+
+    CGFloat width = MIN(CCCardWidth, self.bounds.size.width - 32);
+    CGFloat height = CCMenuHeader + CCMenuRow * (titles.count + 1);
+    CGFloat px = 1.0 / [UIScreen mainScreen].scale;
+    _card = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    _card.bounds = CGRectMake(0, 0, width, height);
+    _card.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    _card.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
+                             UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    _card.layer.cornerRadius = 28;
+    _card.layer.cornerCurve = kCACornerCurveContinuous;
+    _card.clipsToBounds = YES;
+    [self addSubview:_card];
+    UIView *content = _card.contentView;
+
+    UIControl *header = [[UIControl alloc] initWithFrame:CGRectMake(0, 0, width, CCMenuHeader)];
+    [header addTarget:self action:@selector(headerTapped) forControlEvents:UIControlEventTouchUpInside];
+    [content addSubview:header];
+    _moon = [[CC12Moon alloc] initWithFrame:CGRectMake(round(width / 2 - 12.5), 22, 25, 25)];
+    [header addSubview:_moon];
+    [_moon setColour:on ? [UIColor colorWithRed:0.40 green:0.37 blue:0.87 alpha:1.0] : [UIColor whiteColor] animated:false];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 60, width - 32, 22)];
+    title.text = ru ? @"Не беспокоить" : @"Do Not Disturb";
+    title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    title.textColor = [UIColor whiteColor];
+    title.textAlignment = NSTextAlignmentCenter;
+    [header addSubview:title];
+
+    UIView *darker = [[UIView alloc] initWithFrame:CGRectMake(0, CCMenuHeader, width, CCMenuRow * titles.count)];
+    darker.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.12];
+    darker.userInteractionEnabled = NO;
+    [content addSubview:darker];
+
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        CC13MenuRow *row = [[CC13MenuRow alloc] initWithTitle:titles[i] centred:false];
+        row.frame = CGRectMake(0, CCMenuHeader + CCMenuRow * i, width, CCMenuRow);
+        row.tag = i;
+        row.line.hidden = i + 1 == titles.count;
+        row.check.hidden = CCDNDChoice != (NSInteger)i;
+        [row addTarget:self action:@selector(rowTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [content addSubview:row];
+    }
+    CC13MenuRow *footer = [[CC13MenuRow alloc] initWithTitle:ru ? @"Расписание" : @"Schedule" centred:true];
+    footer.frame = CGRectMake(0, height - CCMenuRow, width, CCMenuRow);
+    footer.line.hidden = YES;
+    [footer addTarget:self action:@selector(scheduleTapped) forControlEvents:UIControlEventTouchUpInside];
+    [content addSubview:footer];
+
+    for (NSNumber *y in @[@(CCMenuHeader - px), @(height - CCMenuRow)]) {
+        UIView *line = [[UIView alloc] initWithFrame:CGRectMake(0, y.doubleValue, width, px)];
+        line.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.28];
+        line.userInteractionEnabled = NO;
+        [content addSubview:line];
+    }
+}
+
+// The transform that puts the card over the button it grows out of.
+- (CGAffineTransform)collapsed {
+    UIView *source = self.source;
+    if (!source.window) return CGAffineTransformMakeScale(0.2, 0.2);
+    CGRect from = [source convertRect:source.bounds toView:self];
+    CGSize card = self.card.bounds.size;
+    CGAffineTransform move = CGAffineTransformMakeTranslation(CGRectGetMidX(from) - self.card.center.x,
+                                                              CGRectGetMidY(from) - self.card.center.y);
+    return CGAffineTransformScale(move, from.size.width / card.width, from.size.height / card.height);
+}
+
+- (void)present {
+    self.card.transform = [self collapsed];
+    self.card.alpha = 0;
+    [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0
+                        options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        self.card.transform = CGAffineTransformIdentity;
+        self.card.alpha = 1;
+        self.modules.alpha = 0;
+    } completion:nil];
+}
+
+- (void)dismiss:(bool)animated {
+    if (CCMenuShown == self) CCMenuShown = nil;
+    self.userInteractionEnabled = NO;
+    UIView *modules = self.modules;
+    if (!animated) {
+        modules.alpha = 1;
+        [self removeFromSuperview];
+        return;
+    }
+    CGAffineTransform back = [self collapsed];
+    [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0
+                        options:0 animations:^{
+        self.card.transform = back;
+        self.card.alpha = 0;
+        modules.alpha = 1;
+    } completion:^(BOOL finished) {
+        [self removeFromSuperview];
+    }];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (!CGRectContainsPoint(self.card.frame, [touches.anyObject locationInView:self])) [self dismiss:true];
+}
+
+- (void)refreshSource {
+    UIView *source = self.source;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [source setNeedsLayout];
+        CCModuleRefresh(CCModuleOf(source));
+    });
+}
+
+- (void)headerTapped {
+    NSError *error = nil;
+    bool on = self.activity.selected || [CCDNDService() activeModeAssertionWithError:&error] != nil;
+    if (on) {
+        [CCDNDService() invalidateAllActiveModeAssertionsWithError:&error];
+        CCDNDChoice = -1;
+    } else if (!CCDNDTake([NSClassFromString(@"DNDModeAssertionLifetime") lifetimeForUserRequest])) {
+        return;
+    }
+    [self.moon setColour:on ? [UIColor whiteColor] : [UIColor colorWithRed:0.40 green:0.37 blue:0.87 alpha:1.0] animated:true];
+    [self refreshSource];
+    for (UIView *view in self.card.contentView.subviews) {
+        if ([view isKindOfClass:[CC13MenuRow class]]) ((CC13MenuRow *)view).check.hidden = YES;
+    }
+}
+
+- (void)rowTapped:(CC13MenuRow *)row {
+    Class lifetimes = NSClassFromString(@"DNDModeAssertionLifetime");
+    id lifetime = nil;
+    if (row.tag == 2) {
+        lifetime = [lifetimes lifetimeWithCurrentLocation];
+    } else {
+        NSInteger hour = [[NSCalendar currentCalendar] component:NSCalendarUnitHour fromDate:[NSDate date]];
+        NSDate *end = row.tag == 0 ? [NSDate dateWithTimeIntervalSinceNow:3600]
+                                   : CCNextHour(hour >= 5 && hour < 18 ? 19 : 7);
+        lifetime = [lifetimes lifetimeWithDateInterval:[[NSDateInterval alloc] initWithStartDate:[NSDate date]
+                                                                                        endDate:end]];
+    }
+    if (!CCDNDTake(lifetime)) return;
+    CCDNDChoice = row.tag;
+    row.check.hidden = NO;
+    [self.moon setColour:[UIColor colorWithRed:0.40 green:0.37 blue:0.87 alpha:1.0] animated:true];
+    [self refreshSource];
+    self.userInteractionEnabled = NO;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self dismiss:true];
+    });
+}
+
+- (void)scheduleTapped {
+    [self dismiss:false];
+    id center = [NSClassFromString(@"SBControlCenterController") valueForKey:@"sharedInstance"];
+    SEL close = NSSelectorFromString(@"dismissAnimated:");
+    if ([center respondsToSelector:close]) ((void (*)(id, SEL, BOOL))objc_msgSend)(center, close, YES);
+    id workspace = [NSClassFromString(@"LSApplicationWorkspace") valueForKey:@"defaultWorkspace"];
+    SEL open = NSSelectorFromString(@"openSensitiveURL:withOptions:");
+    if ([workspace respondsToSelector:open])
+        ((BOOL (*)(id, SEL, id, id))objc_msgSend)(workspace, open, [NSURL URLWithString:@"prefs:root=DO_NOT_DISTURB"], nil);
+}
+
+@end
+
+static void CCDismissMenu(void) {
+    [CC13Menu dismissAnimated:false];
+}
+
 // The iOS 12 button: a moon, white tile with a coloured moon when on.
-@interface CC12FocusTile : UIControl
+@interface CC12FocusTile : UIControl <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) FCUIActivityControl *activity;
 @property (nonatomic, strong) CC12Moon *moon;
 @property (nonatomic, strong) NSNumber *active;
@@ -1767,7 +2097,22 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
     _moon = [[CC12Moon alloc] initWithFrame:CGRectZero];
     [self addSubview:_moon];
     [self addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+    // Shorter than the system's own press, which has to wait for this one.
+    UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(held:)];
+    hold.minimumPressDuration = 0.18;
+    hold.delegate = self;
+    [self addGestureRecognizer:hold];
     return self;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
+    NSString *name = NSStringFromClass([other class]);
+    return [other isKindOfClass:[UILongPressGestureRecognizer class]] || [name containsString:@"Press"] ||
+           [name containsString:@"Force"];
+}
+
+- (void)held:(UILongPressGestureRecognizer *)hold {
+    if (hold.state == UIGestureRecognizerStateBegan) [CC13Menu showFrom:self activity:self.activity];
 }
 
 - (void)layoutSubviews {
@@ -2469,6 +2814,7 @@ static UIImage *CCBoltImage(void) {
         dlopen("/System/Library/PrivateFrameworks/ControlCenterUI.framework/ControlCenterUI", RTLD_NOW);
         dlopen("/System/Library/PrivateFrameworks/MediaControls.framework/MediaControls", RTLD_NOW);
         dlopen("/System/Library/PrivateFrameworks/FocusUI.framework/FocusUI", RTLD_NOW);
+        dlopen("/System/Library/PrivateFrameworks/DoNotDisturb.framework/DoNotDisturb", RTLD_NOW);
         %init(Sliders);
         %init(Player);
         %init(Grid);
