@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <AVFoundation/AVFoundation.h>
 #include <dlfcn.h>
 
 // ---------------------------------------------------------------- Interfaces
@@ -937,12 +938,80 @@ static void CCOpenRoutes(UIView *root) {
     else if (player) [CCPlayerController(player) didSelectRoutingButton:system];
 }
 
-// The AirPlay button in the corner of the small module, placed as in iOS 13.
+// The AirPlay glyph of the small module is the Core Animation package iOS 13 shows there
+// (MediaControls.framework, AudioRoutingCorner.ca, brought by OldWallpaper15): 28 x 28 pt,
+// white shapes added to the background at 40 %, blue while another output is in use.
+@interface CC13RouteButton : UIButton
+@end
+
+@implementation CC13RouteButton {
+    CALayer *_package;
+    id _states;
+    NSString *_state;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    NSURL *url = [NSURL fileURLWithPath:@"/var/jb/Library/OldWallpaper15/Control/AudioRoutingCorner.ca"];
+    Class packages = NSClassFromString(@"CAPackage"), controllers = NSClassFromString(@"CAStateController");
+    SEL open = NSSelectorFromString(@"packageWithContentsOfURL:type:options:error:");
+    if ([packages respondsToSelector:open] && [url checkResourceIsReachableAndReturnError:nil]) {
+        id package = ((id (*)(Class, SEL, NSURL *, NSString *, NSDictionary *, NSError **))objc_msgSend)
+            (packages, open, url, @"com.apple.coreanimation-bundle", nil, NULL);
+        CALayer *content = [package valueForKey:@"rootLayer"];
+        if (content) {
+            _package = [CALayer layer];
+            _package.bounds = CGRectMake(0, 0, 28, 28);
+            _package.geometryFlipped = [[package valueForKey:@"geometryFlipped"] boolValue];
+            content.position = CGPointMake(14, 14);
+            [_package addSublayer:content];
+            [self.layer addSublayer:_package];
+            SEL start = NSSelectorFromString(@"initWithLayer:");
+            if ([controllers instancesRespondToSelector:start])
+                _states = ((id (*)(id, SEL, CALayer *))objc_msgSend)([controllers alloc], start, content);
+        }
+    }
+    if (!_package) {
+        UIImage *icon = CCAirPlayImage();
+        [self setImage:CCScaled(icon, 18 / icon.size.width) forState:UIControlStateNormal];
+        self.tintColor = [UIColor whiteColor];
+        self.imageView.alpha = 0.4;
+        self.imageView.layer.compositingFilter = @"plusL";
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _package.position = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+}
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    return CGRectContainsPoint(CGRectInset(self.bounds, -8, -8), point);
+}
+
+- (void)update {
+    bool away = false;
+    for (AVAudioSessionPortDescription *port in AVAudioSession.sharedInstance.currentRoute.outputs)
+        if (![port.portType hasPrefix:@"BuiltIn"] && ![port.portType isEqualToString:AVAudioSessionPortBuiltInSpeaker])
+            away = true;
+    NSString *state = away ? @"connected" : @"available";
+    if (!_states || [state isEqualToString:_state]) return;
+    CALayer *content = _package.sublayers.firstObject;
+    SEL named = NSSelectorFromString(@"stateWithName:"), change = NSSelectorFromString(@"setState:ofLayer:transitionSpeed:");
+    if (![content respondsToSelector:named] || ![_states respondsToSelector:change]) return;
+    id value = ((id (*)(id, SEL, NSString *))objc_msgSend)(content, named, state);
+    if (!value) return;
+    ((void (*)(id, SEL, id, CALayer *, float))objc_msgSend)(_states, change, value, content, 1.0f);
+    _state = state;
+}
+@end
+
+// Placed as MRPlatterViewController of iOS 13 places it: 6 pt from the top right corner.
 static void CCMiniRoute(UIView *root) {
-    UIButton *button = objc_getAssociatedObject(root, &CCRouteKey);
+    CC13RouteButton *button = objc_getAssociatedObject(root, &CCRouteKey);
     if (!button) {
-        button = [UIButton buttonWithType:UIButtonTypeSystem];
-        button.tintColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+        button = [[CC13RouteButton alloc] initWithFrame:CGRectMake(0, 0, 28, 28)];
         __weak UIView *weakRoot = root;
         [button addAction:[UIAction actionWithHandler:^(UIAction *action) {
             UIView *strongRoot = weakRoot;
@@ -953,13 +1022,10 @@ static void CCMiniRoute(UIView *root) {
     if (button.superview != root) [root addSubview:button];
     else if (root.subviews.lastObject != button) [root bringSubviewToFront:button];
     button.hidden = NO;
-    CGFloat w = root.bounds.size.width, h = root.bounds.size.height;
-    UIImage *icon = CCAirPlayImage();
-    CGFloat k = w * 0.119 / icon.size.width;
-    if (fabs([button imageForState:UIControlStateNormal].size.width - icon.size.width * k) > 0.5)
-        [button setImage:CCScaled(icon, k) forState:UIControlStateNormal];
-    CGFloat side = w * 0.26;
-    CCPlace(button, CGRectMake(w * 0.87 - side / 2, h * 0.133 - side / 2, side, side), root);
+    bool reversed = root.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    CGFloat x = reversed ? 6 : root.bounds.size.width - 34;
+    CCPlace(button, CGRectMake(x, 6, 28, 28), root);
+    [button update];
 }
 
 // The iOS 17 button left of the transport controls (the favourite star).
@@ -1899,6 +1965,112 @@ static void CCAirplane(UIView *button) {
 %end
 
 // ----------------------------------------------------------------
+// Charging in the status bar: a bolt to the right of the battery, the battery
+// itself keeps its usual colour. The bolt is the iOS 13 "Black_lightning" image
+// that OldWallpaper15 takes from the firmware; without it the system one stays.
+
+@interface _UIStatusBarDisplayItemPlacement : NSObject
++ (id)placementWithIdentifier:(id)identifier priority:(NSInteger)priority;
+- (id)identifier;
+- (NSInteger)priority;
+@end
+
+@interface _UIStatusBarBatteryView : UIView
+- (NSInteger)chargingState;
+- (BOOL)saverModeActive;
+- (BOOL)isLowBattery;
+- (UIColor *)fillColor;
+- (void)setShowsInlineChargingIndicator:(BOOL)shows;
+- (void)_updateBatteryFillColor;
+@end
+
+@interface _UIStatusBarBatteryItem : NSObject
++ (id)iconDisplayIdentifier;
++ (id)staticIconDisplayIdentifier;
++ (id)chargingDisplayIdentifier;
++ (id)percentDisplayIdentifier;
+- (_UIStatusBarBatteryView *)batteryView;
+- (_UIStatusBarBatteryView *)staticBatteryView;
+- (UIImageView *)chargingView;
+@end
+
+static char CCPlainBatteryKey;
+
+// Adds the system's own bolt item next to the battery, on its outer side.
+static NSArray *CCWithBolt(NSArray *placements) {
+    Class item = NSClassFromString(@"_UIStatusBarBatteryItem");
+    Class placement = NSClassFromString(@"_UIStatusBarDisplayItemPlacement");
+    if (!item || !placement) return placements;
+    id icon = [item iconDisplayIdentifier], fixed = [item staticIconDisplayIdentifier];
+    id charging = [item chargingDisplayIdentifier], percent = [item percentDisplayIdentifier];
+    NSUInteger battery = NSNotFound, number = NSNotFound;
+    for (NSUInteger i = 0; i < placements.count; i++) {
+        id name = [(_UIStatusBarDisplayItemPlacement *)placements[i] identifier];
+        if ([name isEqual:charging]) return placements;
+        if (battery == NSNotFound && ([name isEqual:fixed] || [name isEqual:icon])) battery = i;
+        if ([name isEqual:percent]) number = i;
+    }
+    if (battery == NSNotFound) return placements;
+    // The percentage is always on the inner side, so it tells which way the list runs.
+    BOOL outerFirst = number == NSNotFound || number > battery;
+    NSInteger priority = [(_UIStatusBarDisplayItemPlacement *)placements[battery] priority];
+    NSMutableArray *result = [placements mutableCopy];
+    [result insertObject:[placement placementWithIdentifier:charging priority:priority]
+                 atIndex:outerFirst ? battery : battery + 1];
+    return result;
+}
+
+static UIImage *CCBoltImage(void) {
+    static UIImage *bolt;
+    if (!bolt)
+        bolt = [[UIImage imageWithContentsOfFile:@"/var/jb/Library/OldWallpaper15/Control/Black_lightning@2x.png"]
+            imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    return bolt;
+}
+
+%group Battery
+%hook _UIStatusBarVisualProvider_LegacyPhone
+- (id)orderedDisplayItemPlacementsInRegionWithIdentifier:(id)region {
+    return CCWithBolt(%orig);
+}
+%end
+
+%hook _UIStatusBarBatteryItem
+- (id)applyUpdate:(id)update toDisplayItem:(id)displayItem {
+    id result = %orig;
+    id name = [displayItem valueForKey:@"identifier"];
+    Class item = [self class];
+    if ([name isEqual:[item chargingDisplayIdentifier]]) {
+        NSInteger state = [[update valueForKeyPath:@"data.mainBatteryEntry.state"] integerValue];
+        UIImage *bolt = CCBoltImage();
+        if (bolt) [self chargingView].image = bolt;
+        [displayItem setValue:@(state != 0) forKey:@"enabled"];
+        return result;
+    }
+    _UIStatusBarBatteryView *battery = nil;
+    if ([name isEqual:[item staticIconDisplayIdentifier]]) battery = [self staticBatteryView];
+    else if ([name isEqual:[item iconDisplayIdentifier]]) battery = [self batteryView];
+    if (battery) {
+        objc_setAssociatedObject(battery, &CCPlainBatteryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [battery setShowsInlineChargingIndicator:NO];
+        if ([battery respondsToSelector:@selector(_updateBatteryFillColor)]) [battery _updateBatteryFillColor];
+    }
+    return result;
+}
+%end
+
+// Low Power Mode stays yellow and a low battery stays red; only the green goes.
+%hook _UIStatusBarBatteryView
+- (UIColor *)_batteryFillColor {
+    UIColor *colour = %orig;
+    if (!objc_getAssociatedObject(self, &CCPlainBatteryKey)) return colour;
+    if (![self chargingState] || [self saverModeActive] || [self isLowBattery]) return colour;
+    return [self fillColor] ?: colour;
+}
+%end
+%end
+
+// ----------------------------------------------------------------
 
 %ctor {
     if ([[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) {
@@ -1912,6 +2084,7 @@ static void CCAirplane(UIView *button) {
         %init(Grid);
         %init(Modules);
         %init(Camera);
+        %init(Battery);
         [[NSNotificationCenter defaultCenter]
             addObserverForName:@"kMRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification"
                         object:nil queue:[NSOperationQueue mainQueue]
