@@ -86,8 +86,18 @@ jobs:
               print(line + note)
           PY
           full() { grep -v '^ *$' | sed -E 's/^0x[0-9a-f]+: +([0-9a-f]{2} ){4} *//' | grep -Ev '^(stp|ldp +x|pacibsp|retab|autibsp|nop|brk|eor|tbz)|objc_(retain|release|autorelease|unsafeClaim)|stack_chk' | cut -c1-130; }
-          img() { case "$1" in *CCUI*) echo ControlCenterUI;; *) echo MediaControls;; esac; }
-          dis() { ipsw dyld disass "$D" --symbol "$1" --image "$(img "$1")" 2>&1 | python3 annotate.py "$D" | full; }
+          dis() { ipsw dyld disass "$D" --symbol "$1" 2>&1 | python3 annotate.py "$D" | full; }
+          S='-[MediaControlsHeaderView layoutSubviews]'
+          {
+            echo "### probe"; echo '~~~'
+            ipsw version
+            echo "--- disass"; ipsw dyld disass "$D" --symbol "$S" 2>&1 | head -c 3000
+            echo "--- symaddr"; ipsw dyld symaddr "$D" "$S" --image MediaControls 2>&1 | head -c 1500
+            echo "--- help disass"; ipsw dyld disass --help 2>&1 | head -40
+            echo "--- help class-dump"; ipsw class-dump --help 2>&1 | head -60
+            echo "--- class-dump addresses"; ipsw class-dump "$D" "$P/MediaControls.framework/MediaControls" --class '^MediaControlsHeaderView$' --re -V 2>&1 | head -80
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
           cat *.h | grep -E '^[-+]\[' | sed 's/;$//' | awk '!seen[$0]++' > all.txt
           {
             echo "### classes"; echo '~~~'
