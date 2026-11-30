@@ -699,12 +699,37 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
     return nil;
 }
 
+// Writes the system icon's layer states once, to see which animations it has.
+static void CCDumpLayer(CALayer *layer, int depth, NSMutableString *out) {
+    id states = [layer valueForKey:@"states"];
+    [out appendFormat:@"%*s%@ '%@' states=%@\n", depth * 2, "", NSStringFromClass([layer class]), layer.name,
+        [states isKindOfClass:[NSArray class]] ? [[states valueForKey:@"name"] componentsJoinedByString:@","] : @"-"];
+    for (CALayer *child in layer.sublayers) CCDumpLayer(child, depth + 1, out);
+}
+
+static void CCDumpIcon(UIView *icon) {
+    static bool done;
+    if (done || !icon) return;
+    done = true;
+    NSMutableString *out = [NSMutableString stringWithFormat:@"%@ %@\n", NSStringFromClass([icon class]),
+        NSStringFromCGRect(icon.bounds)];
+    CCDumpLayer(icon.layer, 0, out);
+    [out writeToFile:@"/var/mobile/Documents/CC12-moon.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
 // The iOS 12 button: a plain moon, white tile with a coloured moon when on.
 @interface CC12FocusTile : UIControl
 @property (nonatomic, weak) FCUIActivityControl *activity;
 @property (nonatomic, strong) UIImageView *moon;
 @property (nonatomic, strong) NSNumber *active;
 @property (nonatomic, strong) UIVisualEffectView *platter;
+// The system's own icon, borrowed so that it keeps its animation.
+@property (nonatomic, strong) UIView *ink;
+@property (nonatomic, strong) UIView *icon;
+@property (nonatomic, weak) UIView *home;
+@property (nonatomic) CGRect homeFrame;
+- (void)borrowIcon;
+- (void)returnIcon;
 @end
 
 @implementation CC12FocusTile
@@ -723,6 +748,11 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
     _moon.tintColor = [UIColor whiteColor];
     _moon.contentMode = UIViewContentModeCenter;
     [self addSubview:_moon];
+    // A coloured view shaped by the system icon: its colour is ours, its motion the system's.
+    _ink = [UIView new];
+    _ink.userInteractionEnabled = NO;
+    _ink.backgroundColor = [UIColor whiteColor];
+    [self addSubview:_ink];
     [self addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
     return self;
 }
@@ -732,6 +762,43 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
     self.platter.frame = self.bounds;
     self.moon.bounds = self.bounds;
     self.moon.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    self.ink.frame = self.bounds;
+    self.icon.center = self.moon.center;
+}
+
+- (void)borrowIcon {
+    UIView *icon = CCIvar(self.activity, "_activityIconPackageView");
+    if (!icon) icon = CCIvar(self.activity, "_activityIconImageView");
+    if (self.icon && self.icon != icon) [self returnIcon];
+    self.moon.hidden = icon != nil;
+    self.ink.hidden = icon == nil;
+    if (!icon) return;
+    if (icon.superview && icon.superview != self.ink) {
+        self.home = icon.superview;
+        self.homeFrame = icon.frame;
+        [icon removeFromSuperview];
+        self.ink.maskView = nil;
+    }
+    self.icon = icon;
+    if (self.ink.maskView != icon) self.ink.maskView = icon;
+    icon.hidden = NO;
+    icon.alpha = 1.0;
+    icon.transform = CGAffineTransformIdentity;
+    CGRect bounds = CGRectMake(0, 0, 36, 36);
+    if (!CGRectEqualToRect(icon.bounds, bounds)) icon.bounds = bounds;
+    self.ink.frame = self.bounds;
+    icon.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    CCDumpIcon(icon);
+}
+
+- (void)returnIcon {
+    UIView *icon = self.icon;
+    if (!icon) return;
+    self.ink.maskView = nil;
+    self.icon = nil;
+    [self.home addSubview:icon];
+    icon.frame = self.homeFrame;
+    [self.activity setNeedsLayout];
 }
 
 - (void)setHighlighted:(BOOL)highlighted {
@@ -748,20 +815,15 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
     void (^colors)(void) = ^{
         self.platter.alpha = on ? 0.0 : 1.0;
         self.backgroundColor = on ? [UIColor colorWithWhite:1.0 alpha:0.95] : [UIColor clearColor];
-        self.moon.tintColor = on ? [UIColor colorWithRed:0.39 green:0.35 blue:0.85 alpha:1.0] : [UIColor whiteColor];
+        UIColor *colour = on ? [UIColor colorWithRed:0.39 green:0.35 blue:0.85 alpha:1.0] : [UIColor whiteColor];
+        self.moon.tintColor = colour;
+        self.ink.backgroundColor = colour;
     };
-    if (!animate) {
+    if (animate) {
+        [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionAllowUserInteraction animations:colors completion:nil];
+    } else {
         colors();
-        return;
     }
-    [UIView transitionWithView:self duration:0.3 options:UIViewAnimationOptionTransitionCrossDissolve |
-        UIViewAnimationOptionAllowUserInteraction animations:colors completion:nil];
-    // The moon swings in and settles.
-    self.moon.transform = CGAffineTransformScale(CGAffineTransformMakeRotation(on ? -M_PI / 4 : M_PI / 6), 0.6, 0.6);
-    [UIView animateWithDuration:0.65 delay:0 usingSpringWithDamping:0.5 initialSpringVelocity:0.4
-                        options:UIViewAnimationOptionAllowUserInteraction animations:^{
-        self.moon.transform = CGAffineTransformIdentity;
-    } completion:nil];
 }
 
 - (void)tapped {
@@ -800,6 +862,7 @@ static void CCFocus(CCUIContentModuleContainerViewController *module) {
         objc_setAssociatedObject(module, &key, tile, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (!tile) return;
+    if (!small) [tile returnIcon];
     CCMask(content, small);
     // A tap must switch Focus, not open the list; holding still opens it.
     [module tapRecognizer].enabled = !small;
@@ -810,6 +873,7 @@ static void CCFocus(CCUIContentModuleContainerViewController *module) {
     if (tile.superview != host) [host addSubview:tile];
     else if (host.subviews.lastObject != tile) [host bringSubviewToFront:tile];
     if (!CGRectEqualToRect(tile.frame, host.bounds)) tile.frame = host.bounds;
+    [tile borrowIcon];
     [tile show:activity.selected];
     CCDump(host, @"focus");
 }
