@@ -1,0 +1,11 @@
+Package: com.example.cc12
+Name: CC12
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: iOS 12 style Control Center on iOS 17: classic media player, Focus and Screen Mirroring swapped, old camera icon, no slider stretching.
+Maintainer: you
+Author: you
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 17.0)
+Conflicts: com.example.nostretch17
+Replaces: com.example.nostretch17
