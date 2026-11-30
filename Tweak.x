@@ -356,6 +356,69 @@ static UIImage *CCScaled(UIImage *image, CGFloat k) {
     return [scaled imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
+static bool CCPlaying;
+static void CCRefresh(UIView *view);
+
+// ---------------------------------------------------------------- iOS 12 scrubber
+
+// A thin track with a small round knob. Dragging starts anywhere on the track
+// and moves the knob by the distance the finger travels.
+@interface CC12Scrubber : UISlider
+@property (nonatomic) CGFloat startX;
+@property (nonatomic) float startValue;
+@end
+
+@implementation CC12Scrubber
+- (CGRect)trackRectForBounds:(CGRect)bounds {
+    return CGRectMake(0, CGRectGetMidY(bounds) - 1.5, bounds.size.width, 3);
+}
+- (CGRect)thumbRectForBounds:(CGRect)bounds trackRect:(CGRect)rect value:(float)value {
+    CGFloat d = self.highlighted ? 17 : 7;
+    float span = self.maximumValue - self.minimumValue;
+    CGFloat part = span > 0 ? (value - self.minimumValue) / span : 0;
+    return CGRectMake(rect.origin.x + part * (rect.size.width - d), CGRectGetMidY(rect) - d / 2, d, d);
+}
+- (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    self.startX = [touch locationInView:self].x;
+    self.startValue = self.value;
+    self.highlighted = YES;
+    [self setNeedsLayout];
+    return YES;
+}
+- (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    CGFloat moved = [touch locationInView:self].x - self.startX;
+    self.value = self.startValue + moved / MAX(self.bounds.size.width, 1) * (self.maximumValue - self.minimumValue);
+    [self sendActionsForControlEvents:UIControlEventValueChanged];
+    return YES;
+}
+- (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    self.highlighted = NO;
+    [self setNeedsLayout];
+}
+- (void)cancelTrackingWithEvent:(UIEvent *)event {
+    self.highlighted = NO;
+    [self setNeedsLayout];
+}
+// Control Center's own swipes must not take the finger away.
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
+    return gesture.view == self;
+}
+@end
+
+static UIImage *CCKnob(CGFloat size) {
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(size, size)];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [[UIColor whiteColor] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, size, size)] fill];
+    }];
+}
+
+static NSString *CCClock(double seconds) {
+    long t = (long)MAX(seconds, 0);
+    if (t >= 3600) return [NSString stringWithFormat:@"%ld:%02ld:%02ld", t / 3600, t / 60 % 60, t % 60];
+    return [NSString stringWithFormat:@"%ld:%02ld", t / 60, t % 60];
+}
+
 @interface CC12Overlay : UIView
 @property (nonatomic, weak) MRUNowPlayingView *player;
 @property (nonatomic, strong) UIView *separator;
@@ -368,6 +431,17 @@ static UIImage *CCScaled(UIImage *image, CGFloat k) {
 @property (nonatomic, strong) UIImageView *high;
 @property (nonatomic, strong) UIView *tile;
 @property (nonatomic, strong) UIImageView *appIcon;
+@property (nonatomic, strong) CC12Scrubber *seek;
+@property (nonatomic, strong) UILabel *elapsedLabel;
+@property (nonatomic, strong) UILabel *remainingLabel;
+@property (nonatomic, strong) NSTimer *timer;
+// Playback position reported by the player: `elapsed` seconds at time `stamp`.
+@property (nonatomic) double duration;
+@property (nonatomic) double elapsed;
+@property (nonatomic) double stamp;
+@property (nonatomic) double rate;
+@property (nonatomic) double holdUntil;
+- (void)updateTime;
 @end
 
 static MRUNowPlayingViewController *CCPlayerController(UIView *view) {
@@ -427,7 +501,24 @@ static bool CCIsIdle(UIView *player) {
                                                                      scale:[UIScreen mainScreen].scale];
     }
     [_tile addSubview:_appIcon];
-    for (UIView *v in @[_separator, _progressLine, _tile, _routeLabel, _titleLabel, _airPlay, _volume, _low, _high]) {
+    _seek = [CC12Scrubber new];
+    _seek.minimumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.95];
+    _seek.maximumTrackTintColor = dim;
+    [_seek setThumbImage:CCKnob(7) forState:UIControlStateNormal];
+    [_seek setThumbImage:CCKnob(17) forState:UIControlStateHighlighted];
+    [_seek addTarget:self action:@selector(seekMoved:) forControlEvents:UIControlEventValueChanged];
+    [_seek addTarget:self action:@selector(seekEnded:)
+        forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
+    _elapsedLabel = [UILabel new];
+    _remainingLabel = [UILabel new];
+    _remainingLabel.textAlignment = NSTextAlignmentRight;
+    for (UILabel *label in @[_elapsedLabel, _remainingLabel]) {
+        label.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+        label.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
+    }
+    _seek.hidden = _elapsedLabel.hidden = _remainingLabel.hidden = YES;
+    for (UIView *v in @[_separator, _progressLine, _tile, _routeLabel, _titleLabel, _airPlay, _volume, _low, _high,
+                        _elapsedLabel, _remainingLabel, _seek]) {
         [self addSubview:v];
     }
     return self;
@@ -441,6 +532,84 @@ static bool CCIsIdle(UIView *player) {
 
 - (void)routeTapped:(UIButton *)sender {
     [CCPlayerController(self.player) didSelectRoutingButton:sender];
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [self.timer invalidate];
+    self.timer = nil;
+    if (!self.window) return;
+    __weak CC12Overlay *weakSelf = self;
+    self.timer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+        CC12Overlay *overlay = weakSelf;
+        if (!overlay) [timer invalidate];
+        else if (!overlay.hidden) [overlay updateTime];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
+    [self updateTime];
+}
+
+- (void)updateTime {
+    static void (*query)(dispatch_queue_t, void (^)(NSDictionary *));
+    if (!query) {
+        void *remote = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
+        if (remote) query = (void (*)(dispatch_queue_t, void (^)(NSDictionary *)))
+            dlsym(remote, "MRMediaRemoteGetNowPlayingInfo");
+    }
+    if (!query) return;
+    __weak CC12Overlay *weakSelf = self;
+    query(dispatch_get_main_queue(), ^(NSDictionary *info) {
+        CC12Overlay *overlay = weakSelf;
+        if (!overlay || overlay.seek.tracking) return;
+        bool had = overlay.duration > 0;
+        // Right after seeking the player still reports the old position.
+        if (CACurrentMediaTime() >= overlay.holdUntil) {
+            NSNumber *rate = info[@"kMRMediaRemoteNowPlayingInfoPlaybackRate"];
+            NSDate *date = info[@"kMRMediaRemoteNowPlayingInfoTimestamp"];
+            overlay.duration = [info[@"kMRMediaRemoteNowPlayingInfoDuration"] doubleValue];
+            overlay.elapsed = [info[@"kMRMediaRemoteNowPlayingInfoElapsedTime"] doubleValue];
+            overlay.rate = rate ? [rate doubleValue] : (CCPlaying ? 1.0 : 0.0);
+            overlay.stamp = date ? date.timeIntervalSinceReferenceDate : [NSDate timeIntervalSinceReferenceDate];
+        }
+        // Live streams have no length; the player then shows the system controls.
+        if (!isfinite(overlay.duration) || overlay.duration > 86400) overlay.duration = 0;
+        [overlay showTime];
+        if (had != (overlay.duration > 0) && overlay.player) CCRefresh(overlay.player);
+    });
+}
+
+- (void)showTime {
+    if (self.duration <= 0) return;
+    double now = [NSDate timeIntervalSinceReferenceDate];
+    double position = self.elapsed + self.rate * (now - self.stamp);
+    position = MIN(MAX(position, 0), self.duration);
+    self.seek.maximumValue = self.duration;
+    self.seek.value = position;
+    [self showClock:position];
+}
+
+- (void)showClock:(double)position {
+    self.elapsedLabel.text = CCClock(position);
+    // Both numbers are cut to whole seconds, so they always add up to the length.
+    self.remainingLabel.text = [@"\u2212" stringByAppendingString:CCClock((long)self.duration - (long)position)];
+}
+
+- (void)seekMoved:(UISlider *)sender {
+    [self showClock:sender.value];
+}
+
+- (void)seekEnded:(UISlider *)sender {
+    static void (*seek)(double);
+    if (!seek) {
+        void *remote = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
+        if (remote) seek = (void (*)(double))dlsym(remote, "MRMediaRemoteSetElapsedTime");
+    }
+    if (!seek) return;
+    seek(sender.value);
+    self.elapsed = sender.value;
+    self.stamp = [NSDate timeIntervalSinceReferenceDate];
+    self.holdUntil = CACurrentMediaTime() + 1.0;
+    [self showClock:sender.value];
 }
 
 - (void)volumeChanged:(UISlider *)sender {
@@ -457,6 +626,9 @@ static bool CCIsIdle(UIView *player) {
     CGFloat w = card.width, k = w / CCCardWidth;
     self.separator.frame = CCCardRect(card, 0, 98, CCCardWidth, 0.5);
     self.progressLine.frame = CCCardRect(card, 25, 121, 267, 3);
+    self.seek.frame = CCCardRect(card, 25, 104.5, 267, 36);
+    self.elapsedLabel.frame = CCCardRect(card, 25.5, 130, 90, 17);
+    self.remainingLabel.frame = CCCardRect(card, 199.5, 130, 90, 17);
     self.tile.frame = CCCardRect(card, CCCover.origin.x, CCCover.origin.y, CCCover.size.width, CCCover.size.height);
     self.appIcon.frame = CGRectInset(self.tile.bounds, 14 * k, 14 * k);
     self.routeLabel.font = [UIFont systemFontOfSize:10 * k weight:UIFontWeightMedium];
@@ -507,9 +679,6 @@ static void CCSetButton(UIView *button, CGFloat dx, CGFloat scale) {
 }
 
 static void CCHideGlyphs(UIView *view, UIView *keep);
-static void CCRefresh(UIView *view);
-
-static bool CCPlaying;
 static __weak UIView *CCPlayButton;
 
 static void CCQueryPlaying(void) {
@@ -615,6 +784,11 @@ static UILabel *CCMiniTitle(UIView *root) {
     return label;
 }
 
+// The iOS 17 button left of the transport controls (the favourite star).
+static void CCHideLeading(MRUNowPlayingTransportControlsView *controls) {
+    if ([controls respondsToSelector:@selector(leadingButton)]) CCMask([controls leadingButton], true);
+}
+
 static void CCCompact(MRUNowPlayingView *player, UIView *root) {
     CGSize s = root.bounds.size;
     CC12Overlay *overlay = objc_getAssociatedObject(player, &CCOverlayKey);
@@ -622,6 +796,7 @@ static void CCCompact(MRUNowPlayingView *player, UIView *root) {
     MRUNowPlayingHeaderView *header = [player headerView];
     CCMask([header routingButton], true);
     CCMask([[player transportControlsView] routingButton], true);
+    CCHideLeading([player transportControlsView]);
     CCMask([player artworkView], true);
     CCMask([player timeControlsView], true);
     CCMask([player volumeControlsView], true);
@@ -716,6 +891,7 @@ static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
     MRUNowPlayingHeaderView *header = [player headerView];
     CCMask([header routingButton], true);
     CCMask([[player transportControlsView] routingButton], true);
+    CCHideLeading([player transportControlsView]);
     if ([root respondsToSelector:@selector(routingButton)]) CCMask([(MRUControlCenterView *)root routingButton], true);
     UIView *labels = [header labelView];
     CCMask(labels, idle);
@@ -725,9 +901,12 @@ static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
 
     MRUNowPlayingTimeControlsView *time = [player timeControlsView];
     bool noTime = !time || time.hidden || time.alpha < 0.01 || time.bounds.size.height < 1;
-    CCMask(time, idle);
-    overlay.progressLine.hidden = !(idle || noTime);
-    if (time && !idle) {
+    // Our iOS 12 scrubber replaces the system one once the track length is known.
+    bool own = !idle && overlay.duration > 0;
+    CCMask(time, idle || own);
+    overlay.seek.hidden = overlay.elapsedLabel.hidden = overlay.remainingLabel.hidden = !own;
+    overlay.progressLine.hidden = own || !(idle || noTime);
+    if (time && !idle && !own) {
         CCPlace(time, CCCardRect(card, 25, 111, 267, 44), player);
         [time layoutIfNeeded];
         UIView *slider = [time slider];
@@ -748,6 +927,20 @@ static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
     CCMask(volume, true);
     UISlider *real = [volume slider];
     if (real && !overlay.volume.tracking) overlay.volume.value = real.value;
+}
+
+// iOS 12 has no "add to favourites" star: hides whatever button draws one.
+static void CCHideStar(UIImageView *view) {
+    UIImage *image = view.image;
+    if (!image || ![[image.description lowercaseString] containsString:@": star"]) return;
+    UIView *target = view;
+    for (UIView *v = view; v; v = v.superview) {
+        if ([v isKindOfClass:[UIControl class]]) {
+            target = v;
+            break;
+        }
+    }
+    CCMask(target, true);
 }
 
 static void CCApply(UIView *root) {
@@ -771,6 +964,8 @@ static void CCApply(UIView *root) {
             found = true;
         } else if ([view isKindOfClass:NSClassFromString(@"MRUControlCenterRouteButton")]) {
             CCMask(view, compact || expanded);
+        } else if ([view isKindOfClass:[UIImageView class]]) {
+            CCHideStar((UIImageView *)view);
         }
     });
     if (found && compact) CCDump(root, @"compact");
