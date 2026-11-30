@@ -118,6 +118,35 @@ typedef struct { CCPoint origin; CCSize size; } CCRect;
 %end
 %end
 
+// iOS 17 draws the speaker on the volume slider larger than iOS 12 did. Shrinks it
+// about its own centre, 34 pt above the bottom of the closed slider.
+static void CCVolumeGlyph(UIView *slider) {
+    CGSize s = slider.bounds.size;
+    if (s.width < 40 || s.width > 90 || s.height < s.width * 1.5) return;
+    bool volume = false;
+    for (UIResponder *r = slider; r && !volume; r = r.nextResponder) {
+        NSString *name = NSStringFromClass([r class]);
+        volume = [name containsString:@"Volume"] || [name containsString:@"Audio"];
+    }
+    if (!volume) return;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithArray:slider.subviews];
+    for (NSUInteger i = 0; i < queue.count; i++) {
+        UIView *view = queue[i];
+        bool glyph = [NSStringFromClass([view class]) containsString:@"PackageView"] ||
+            ([view isKindOfClass:[UIImageView class]] && ((UIImageView *)view).image && view.bounds.size.width < s.width);
+        if (!glyph) {
+            [queue addObjectsFromArray:view.subviews];
+            continue;
+        }
+        CGPoint centre = [view convertPoint:CGPointMake(s.width / 2, s.height - 34) fromView:slider];
+        CGFloat k = 0.855;
+        CATransform3D t = CATransform3DMakeTranslation((centre.x - CGRectGetMidX(view.bounds)) * (1 - k),
+                                                       (centre.y - CGRectGetMidY(view.bounds)) * (1 - k), 0);
+        t = CATransform3DScale(t, k, k, 1.0);
+        if (!CATransform3DEqualToTransform(view.layer.sublayerTransform, t)) view.layer.sublayerTransform = t;
+    }
+}
+
 %group Sliders
 %hook CCUIBaseSliderView
 
@@ -143,6 +172,17 @@ typedef struct { CCPoint origin; CCSize size; } CCRect;
 
 - (bool)shouldAlwaysEnableButtonElasticity {
     return false;
+}
+
+- (void)layoutSubviews {
+    %orig;
+    CCVolumeGlyph((UIView *)self);
+    // The glyph may be placed after this returns.
+    __weak UIView *slider = (UIView *)self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *strongSlider = slider;
+        if (strongSlider) CCVolumeGlyph(strongSlider);
+    });
 }
 
 %end
@@ -752,7 +792,7 @@ static bool CCGlyph(UIView *button, NSUInteger position) {
 
 // Moves the drawing rather than the frame: iOS keeps resetting button frames.
 static void CCTransport(MRUNowPlayingTransportControlsView *controls, UIView *root, CGFloat leftX, CGFloat rightX,
-                        CGFloat centerScale, CGFloat sideScale) {
+                        CGFloat centerScale, CGFloat sideScale, CGFloat iconScale) {
     if (!controls) return;
     CGFloat width = root.bounds.size.width;
     NSArray *fractions = @[@(leftX), @0.5, @(rightX)];
@@ -764,8 +804,8 @@ static void CCTransport(MRUNowPlayingTransportControlsView *controls, UIView *ro
         CGFloat column = [root convertPoint:button.center fromView:button.superview].x;
         CGFloat dx = leftX > 0 ? width * [fractions[i] doubleValue] - column : 0;
         CGFloat scale = i == 1 ? centerScale : sideScale;
-        // The compact module shows the same icons a quarter larger.
-        if (CCGlyph(button, i)) scale = centerScale > 1.2 ? 1.25 : 1.0;
+        // Our icons have their own size; the others keep the system one.
+        if (CCGlyph(button, i)) scale = iconScale;
         CCSetButton(button, dx, scale);
     }
 }
@@ -812,7 +852,8 @@ static void CCCompact(MRUNowPlayingView *player, UIView *root) {
 
     MRUNowPlayingTransportControlsView *transport = [player transportControlsView];
     CCSetCenterY(transport, root, s.height * 0.72);
-    CCTransport(transport, root, 0.17, 0.83, 1.34, 1.17);
+    // Sizes from the iOS 12 compact module: the play triangle is 24 x 27 pt.
+    CCTransport(transport, root, 0.17, 0.83, 1.0, 1.0, 0.79);
 }
 
 static void CCRound(UIView *artwork, CGFloat radius) {
@@ -921,7 +962,7 @@ static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
     CCMask(transport, false);
     CCPlace(transport, CCCardRect(card, 0, 187, CCCardWidth, 54), player);
     [transport layoutIfNeeded];
-    CCTransport(transport, player, 0.197, 0.804, 1.07, 0.94);
+    CCTransport(transport, player, 0.197, 0.804, 1.07, 0.94, 1.0);
 
     MRUNowPlayingVolumeControlsView *volume = [player volumeControlsView];
     CCMask(volume, true);
@@ -1227,8 +1268,8 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     self.platter.frame = self.bounds;
-    // 25 pt across on the screenshot.
-    CGFloat d = round(self.bounds.size.width * 0.37);
+    // 24 pt across on the iPhone 5s screenshot.
+    CGFloat d = round(self.bounds.size.width * 0.348);
     self.moon.bounds = CGRectMake(0, 0, d, d);
     self.moon.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
 }
@@ -1494,8 +1535,8 @@ static UIImage *CCCameraImage(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         // Drawn in the units measured from the iOS 12 screenshot (365 x 271).
-        CGFloat scale = 34.0 / 365.0;
-        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(34, 271 * scale)];
+        CGFloat scale = 32.0 / 365.0;
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(32, 271 * scale)];
         image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
             CGContextRef c = context.CGContext;
             CGContextScaleCTM(c, scale, scale);
