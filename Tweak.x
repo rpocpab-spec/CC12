@@ -1255,7 +1255,7 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
     self.layer.cornerRadius = 19;
     self.layer.cornerCurve = kCACornerCurveContinuous;
     self.clipsToBounds = YES;
-    // The Focus module draws its own background, so hiding its content removes it.
+    // Used only when the module's own background cannot be found.
     _platter = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
     _platter.userInteractionEnabled = NO;
     [self addSubview:_platter];
@@ -1317,8 +1317,21 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
 
 @end
 
+// The square background that the Focus module draws behind its round button.
+static UIView *CCFocusBackground(UIView *view, CGSize size) {
+    for (UIView *child in view.subviews) {
+        if ([NSStringFromClass([child class]) containsString:@"ActivityList"]) continue;
+        if ([NSStringFromClass([child class]) containsString:@"MaterialView"] &&
+            fabs(child.bounds.size.width - size.width) < 1 && fabs(child.bounds.size.height - size.height) < 1) return child;
+        UIView *found = CCFocusBackground(child, size);
+        if (found) return found;
+    }
+    return nil;
+}
+
 static void CCFocus(CCUIContentModuleContainerViewController *module) {
     static char key;
+    static char maskedKey;
     UIView *host = [module moduleContentView];
     UIView *content = [module contentViewController].view;
     if (!host || !content) return;
@@ -1335,13 +1348,28 @@ static void CCFocus(CCUIContentModuleContainerViewController *module) {
         objc_setAssociatedObject(module, &key, tile, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (!tile) return;
-    CCMask(content, small);
+    // Keeps the system background, so the tile matches its neighbours, and hides
+    // everything drawn beside it, the round button included.
+    UIView *background = small ? CCFocusBackground(content, s) : nil;
+    NSMutableArray *masked = [NSMutableArray array];
+    for (UIView *view = background; view && view != content; view = view.superview) {
+        for (UIView *other in view.superview.subviews) {
+            if (other != view) [masked addObject:other];
+        }
+    }
+    for (UIView *view in objc_getAssociatedObject(module, &maskedKey)) {
+        if (![masked containsObject:view]) CCMask(view, false);
+    }
+    for (UIView *view in masked) CCMask(view, true);
+    objc_setAssociatedObject(module, &maskedKey, masked, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCMask(content, small && !background);
     // A tap must switch Focus, not open the list; holding still opens it.
     [module tapRecognizer].enabled = !small;
     [module expandModuleOnTouchTapRecognizer].enabled = !small;
     tile.hidden = !small;
     if (!small) return;
     tile.activity = activity;
+    tile.platter.hidden = background != nil;
     if (tile.superview != host) [host addSubview:tile];
     else if (host.subviews.lastObject != tile) [host bringSubviewToFront:tile];
     if (!CGRectEqualToRect(tile.frame, host.bounds)) tile.frame = host.bounds;
