@@ -5,8 +5,8 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
-      - name: Install ipsw
-        run: brew install blacktop/tap/ipsw && ipsw version
+      - name: Install tools
+        run: brew install blacktop/tap/ipsw && python3 -m venv "$HOME/venv" && "$HOME/venv/bin/pip" install -q capstone
 
       - name: Keep the extracted firmware cache
         id: dsc
@@ -24,21 +24,24 @@ jobs:
           case "$URL" in https://updates.cdn-apple.com/*|https://*.apple.com/*|http://updates-http.cdn-apple.com/*|http://*.apple.com/*) ;; *) echo "not an Apple URL: $URL"; exit 1;; esac
           curl -fsSL -o fw.ipsw "$URL"
           F=$(unzip -l fw.ipsw | grep -E '\.dmg$' | sort -n | tail -1 | awk '{print $NF}')
-          unzip -q fw.ipsw "$F" && rm fw.ipsw
+          unzip -q fw.ipsw "$F"
           hdiutil attach -nobrowse -readonly -mountpoint "$PWD/mnt" "$F"
           mkdir -p out && cp mnt/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64 out/
           ls -l out
 
-      - name: Media player and grid layout values
+      - name: Media player layout values
         run: |
           set -u
           cd w
-          D=$(find out -name 'dyld_shared_cache_arm64' | head -1)
-          test -n "$D"
+          D=out/dyld_shared_cache_arm64
           P=/System/Library/PrivateFrameworks
-          for f in MediaControls ControlCenterUI ControlCenterUIKit; do ipsw class-dump "$D" "$P/$f.framework/$f" > "$f.h" 2>"$f.err" || true; wc -l "$f.h"; done
-          cat > annotate.py <<'PY'
+          C='^MediaControls(HeaderView|TransportStackView|ContainerView|ParentContainerView|PanelViewController|EndpointsViewController|VolumeContainerView|TimeControl|TransportButton|RoutingButtonView|VolumeSlider)$'
+          ipsw class-dump "$D" "$P/MediaControls.framework/MediaControls" --class "$C" --re -V --no-color > mc.h
+          ipsw class-dump "$D" "$P/ControlCenterUI.framework/ControlCenterUI" --class '^CCUIModuleCollectionViewController$' --re -V --no-color > cc.h
+          cat > values.py <<'PY'
+          # Prints the numbers and selectors each layout method uses.
           import re, struct, sys
+          import capstone
           f = open(sys.argv[1], 'rb')
           head = f.read(32)
           off, count = struct.unpack_from('<II', head, 16)
@@ -49,66 +52,76 @@ jobs:
                   if a <= addr and addr + n <= a + size:
                       f.seek(fo + addr - a)
                       return f.read(n)
-          def sext(v, bits):
-              return v - (1 << bits) if v >> (bits - 1) else v
-          regs = {}
-          for line in sys.stdin:
-              line = line.rstrip('\n')
-              m = re.match(r'(0x[0-9a-fA-F]+):', line)
-              note = ''
-              if m:
-                  pc = int(m.group(1), 16)
-                  raw = read(pc, 4)
-                  if raw:
-                      w = struct.unpack('<I', raw)[0]
-                      rd, rn = w & 31, (w >> 5) & 31
-                      top = w & 0xFFC00000
-                      if w & 0x9F000000 == 0x90000000:
-                          imm = sext((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3), 21) << 12
-                          regs[rd] = (pc & ~0xFFF) + imm
-                      elif top == 0x91000000 and rn in regs:
-                          regs[rd] = regs[rn] + ((w >> 10) & 0xFFF)
-                      else:
-                          kind = {0xFD400000: (8, 'd'), 0xBD400000: (4, 'f'), 0x3DC00000: (16, 'dd')}.get(top)
-                          if kind and rn in regs:
-                              raw = read(regs[rn] + ((w >> 10) & 0xFFF) * kind[0], kind[0])
-                              if raw:
-                                  note = '  ;= ' + ', '.join('%g' % v for v in struct.unpack('<' + kind[1], raw))
-                          elif w & 0xFF000000 in (0x5C000000, 0x9C000000):
-                              n, fmt = (8, 'd') if w >> 24 == 0x5C else (16, 'dd')
-                              raw = read(pc + sext((w >> 5) & 0x7FFFF, 19) * 4, n)
+          def text(addr):
+              raw = read(addr, 64) or b''
+              s = raw.split(b'\0')[0]
+              if len(s) > 2 and all(32 <= c < 127 for c in s):
+                  return s.decode()
+          methods = {}
+          for path in sys.argv[2:]:
+              cls, addr = None, None
+              for line in open(path):
+                  m = re.match(r'@interface (\w+)', line)
+                  if m:
+                      cls = m.group(1)
+                  m = re.match(r'// (0x[0-9a-f]+)', line)
+                  if m:
+                      addr = int(m.group(1), 16)
+                      continue
+                  m = re.match(r'([-+]) \(.*?\)(.*);', line)
+                  if m and addr:
+                      sel = ''.join(re.findall(r'(\w+:)', re.sub(r'\([^()]*\)', '', m.group(2)))) or m.group(2).strip()
+                      methods[addr] = '%s[%s %s]' % (m.group(1), cls, sel)
+                  addr = None
+          starts = sorted(methods)
+          want = re.compile(r'layoutSubviews|_layout|LayoutSubviews|preferredExpandedContent|sizeThatFits|[Ss]tyle|FontSize|_configure|initWithFrame|viewDidLoad|_updateButton|_currentLayoutOptions|[Ii]nsets')
+          md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+          md.detail = False
+          for i, start in enumerate(starts):
+              name = methods[start]
+              if not want.search(name):
+                  continue
+              end = min(starts[i + 1] if i + 1 < len(starts) else start + 4000, start + 4000)
+              print('=== ' + name)
+              pages = {}
+              for ins in md.disasm(read(start, end - start) or b'', start):
+                  op, args = ins.mnemonic, ins.op_str
+                  note = ''
+                  a = [x.strip() for x in args.split(',')]
+                  if op == 'adrp':
+                      pages[a[0]] = int(a[1].lstrip('#'), 0)
+                      continue
+                  if op == 'add' and len(a) == 3 and a[1] in pages and a[2].startswith('#'):
+                      pages[a[0]] = pages[a[1]] + int(a[2][1:], 0)
+                      s = text(pages[a[0]])
+                      if not s:
+                          p = read(pages[a[0]] + 16, 8)
+                          s = p and text(struct.unpack('<Q', p)[0] & 0xFFFFFFFFFF)
+                      if not s:
+                          continue
+                      note = '  ; "%s"' % s
+                  elif op == 'ldr':
+                      m = re.match(r'(\w+), \[(\w+)(?:, #(\w+))?\]$', args)
+                      if m and m.group(2) in pages:
+                          reg, at = m.group(1), pages[m.group(2)] + int(m.group(3) or '0', 0)
+                          if reg[0] in 'dsq':
+                              n, fmt = {'d': (8, 'd'), 's': (4, 'f'), 'q': (16, 'dd')}[reg[0]]
+                              raw = read(at, n)
                               if raw:
                                   note = '  ;= ' + ', '.join('%g' % v for v in struct.unpack('<' + fmt, raw))
-                          elif w & 0x7FC00000 == 0x29400000:
-                              regs.pop(rd, None)
-                          elif top == 0xF9400000:
-                              regs.pop(rd, None)
-              print(line + note)
+                          else:
+                              raw = read(at, 8)
+                              s = raw and text(struct.unpack('<Q', raw)[0] & 0xFFFFFFFFFF)
+                              pages.pop(reg, None)
+                              if s:
+                                  note = '  ; sel %s' % s
+                  if note or op[0] == 'f' or op in ('bl', 'b', 'ret', 'cmp', 'cbz', 'cbnz', 'scvtf', 'ucvtf') or op.startswith('b.') or (op in ('mov', 'movi', 'orr') and a[-1].startswith('#')):
+                      print('%x %s %s%s' % (ins.address & 0xFFFF, op, args, note))
           PY
-          full() { grep -v '^ *$' | sed -E 's/^0x[0-9a-f]+: +([0-9a-f]{2} ){4} *//' | grep -Ev '^(stp|ldp +x|pacibsp|retab|autibsp|nop|brk|eor|tbz)|objc_(retain|release|autorelease|unsafeClaim)|stack_chk' | cut -c1-130; }
-          dis() { ipsw dyld disass "$D" --symbol "$1" 2>&1 | python3 annotate.py "$D" | full; }
-          S='-[MediaControlsHeaderView layoutSubviews]'
           {
-            echo "### probe"; echo '~~~'
-            ipsw version
-            echo "--- disass"; ipsw dyld disass "$D" --symbol "$S" 2>&1 | head -c 3000
-            echo "--- symaddr"; ipsw dyld symaddr "$D" "$S" --image MediaControls 2>&1 | head -c 1500
-            echo "--- help disass"; ipsw dyld disass --help 2>&1 | head -40
-            echo "--- help class-dump"; ipsw class-dump --help 2>&1 | head -60
-            echo "--- class-dump addresses"; ipsw class-dump "$D" "$P/MediaControls.framework/MediaControls" --class '^MediaControlsHeaderView$' --re -V 2>&1 | head -80
-            echo '~~~'
-          } >> "$GITHUB_STEP_SUMMARY"
-          cat *.h | grep -E '^[-+]\[' | sed 's/;$//' | awk '!seen[$0]++' > all.txt
-          {
-            echo "### classes"; echo '~~~'
-            grep -hE '^@interface (MediaControls|MP[A-Za-z]*Volume|CCUILayoutOptions)' *.h | awk '{print $2" : "$4}' | sort -u
-            echo '~~~'
-            grep -E '^-\[(MediaControls(HeaderView|TransportStackView|ContainerView|ParentContainerView|PanelViewController|EndpointsViewController|VolumeContainerView|TimeControl|TransportButton|RoutingButtonView|VolumeSlider))[ (]' all.txt | grep -E 'layoutSubviews|_layout|viewDidLayoutSubviews|viewWillLayoutSubviews|preferredExpandedContent|sizeThatFits|_updateStyle|updateStyle|FontSize|_configure|initWithFrame|viewDidLoad|_updateButton|setStyle' > u.txt
-            grep -E '^-\[(CCUIModuleCollectionViewController _currentLayoutOptions|CCUIModuleCollectionViewController _layoutOptions)' all.txt >> u.txt
-            echo "### symbols"; echo '~~~'; cat u.txt; echo '~~~'
-            echo "### disassembly"; echo '~~~'
-            while IFS= read -r s; do echo "=== $s"; dis "$s" | head -260; done < u.txt | head -c 600000
+            echo "### layout values"; echo '~~~'
+            "$HOME/venv/bin/python" values.py "$D" mc.h cc.h | head -c 800000
             echo '~~~'
           } > report.md
-          wc -c report.md u.txt
+          wc -c mc.h cc.h report.md
           head -c 900000 report.md >> "$GITHUB_STEP_SUMMARY"
