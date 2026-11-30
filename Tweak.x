@@ -69,6 +69,8 @@ typedef struct { CCPoint origin; CCSize size; } CCRect;
 @end
 @interface CCUIButtonModuleView : UIControl
 @end
+@interface CCUIRoundButton : UIControl
+@end
 @interface FCUIActivityControl : UIControl
 - (id)defaultAction;
 @end
@@ -465,8 +467,38 @@ static void CCRound(UIView *artwork, CGFloat radius) {
     }
 }
 
+// iOS 17 opens the card about 319 x 302, which squeezes the layout. Whatever views
+// draw it, resize every one that covers the same area to the iOS 12 card.
+static void CCFitCard(UIView *player) {
+    UIWindow *window = player.window;
+    CGRect card = [player convertRect:player.bounds toView:window];
+    CGFloat w = card.size.width, h = card.size.height;
+    if (w < 290 || w > 340 || h < 250 || h > 345) return;
+    if (fabs(w - CCCardWidth) < 1 && fabs(h - CCCardHeight) < 1) return;
+    NSMutableArray *views = [NSMutableArray array];
+    NSMutableArray *sizes = [NSMutableArray array];
+    CCWalk(window, ^(UIView *view) {
+        if (view == window) return;
+        CGRect r = [view convertRect:view.bounds toView:window];
+        if (fabs(CGRectGetMinX(r) - CGRectGetMinX(card)) > 8 || fabs(CGRectGetMaxX(r) - CGRectGetMaxX(card)) > 8 ||
+            fabs(CGRectGetMinY(r) - CGRectGetMinY(card)) > 8 || fabs(CGRectGetMaxY(r) - CGRectGetMaxY(card)) > 8) return;
+        [views addObject:view];
+        [sizes addObject:[NSValue valueWithCGSize:CGSizeMake(view.bounds.size.width * CCCardWidth / w,
+                                                             view.bounds.size.height * CCCardHeight / h)]];
+    });
+    CGPoint middle = CGPointMake(CGRectGetMidX(card), CGRectGetMidY(card));
+    // Parents come first, so autoresized children are corrected afterwards.
+    for (NSUInteger i = 0; i < views.count; i++) {
+        UIView *view = views[i];
+        CGRect b = view.bounds;
+        b.size = [sizes[i] CGSizeValue];
+        view.bounds = b;
+        view.center = [view.superview convertPoint:middle fromView:window];
+    }
+}
+
 static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
-    if (player.superview == root) CCPlace(player, root.bounds, root);
+    CCFitCard(player);
     CGFloat w = player.bounds.size.width, h = player.bounds.size.height;
     UILabel *mini = objc_getAssociatedObject(root, &CCLabelKey);
     mini.hidden = YES;
@@ -530,39 +562,12 @@ static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
     if (real && !overlay.volume.tracking) overlay.volume.value = real.value;
 }
 
-// iOS 17 can open the card shorter than asked, which squeezes the whole layout.
-// Grows the root and every view around it that shares its size, keeping centres.
-static void CCGrowCard(UIView *root) {
-    CGSize old = root.bounds.size;
-    if (fabs(old.width - CCCardWidth) > 8 || old.height > CCCardHeight - 0.5) return;
-    bool (^same)(UIView *) = ^bool(UIView *view) {
-        return fabs(view.bounds.size.width - old.width) < 1 && fabs(view.bounds.size.height - old.height) < 1;
-    };
-    UIView *top = root;
-    while (top.superview && same(top.superview)) top = top.superview;
-    NSMutableArray *views = [NSMutableArray array];
-    CCWalk(top, ^(UIView *view) {
-        if (same(view)) [views addObject:view];
-    });
-    for (UIView *view in views) {
-        // A child may already have followed its parent through autoresizing.
-        CGRect b = view.bounds;
-        b.size.height = CCCardHeight;
-        view.bounds = b;
-        if (view != top) view.center = CGPointMake(view.center.x, CCCardHeight / 2);
-    }
-}
-
 static void CCApply(UIView *root) {
     // Laying out a moved view calls back into this function.
     static bool applying;
     if (applying || !root || !root.window) return;
     applying = true;
     CGSize s = root.bounds.size;
-    if (s.width >= 250 && s.height >= 250) {
-        CCGrowCard(root);
-        s = root.bounds.size;
-    }
     bool compact = s.width > 100 && s.width < 210 && fabs(s.width - s.height) < 30;
     bool expanded = s.width >= 250 && s.height >= 250;
     Class playing = NSClassFromString(@"MRUNowPlayingView");
@@ -1033,9 +1038,10 @@ static void CCModuleRefresh(CCUIContentModuleContainerViewController *module) {
 static CGRect CCTallCard(CCUIContentModuleContainerViewController *module, CGRect r) {
     Class player = NSClassFromString(@"MRUControlCenterViewController");
     if (![[module contentViewController] isKindOfClass:player]) return r;
-    if (fabs(r.size.width - CCCardWidth) > 2 || r.size.height < 200 || r.size.height > CCCardHeight - 0.5) return r;
+    if (fabs(r.size.width - CCCardWidth) > 8 || r.size.height < 200 || r.size.height > CCCardHeight - 0.5) return r;
+    if (r.origin.x > 10) r.origin.x += (r.size.width - CCCardWidth) / 2;
     if (r.origin.y > 40) r.origin.y -= (CCCardHeight - r.size.height) / 2;
-    r.size.height = CCCardHeight;
+    r.size = CGSizeMake(CCCardWidth, CCCardHeight);
     return r;
 }
 
@@ -1123,30 +1129,38 @@ static UIImage *CCCameraImage(void) {
     return image;
 }
 
-// The iOS 12 flashlight is slimmer than the iOS 17 one (13 x 34 pt on the screenshot).
+// Traced from the iOS 12 screenshot (13.2 x 34.4 pt).
 static UIImage *CCDrawFlashlight(bool on) {
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(13, 34)];
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(13.2, 34.4)];
     UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
         CGContextRef c = context.CGContext;
         [[UIColor whiteColor] setFill];
-        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, 13, 2) cornerRadius:0.8] fill];
+        UIBezierPath *cap = [UIBezierPath bezierPath];
+        [cap moveToPoint:CGPointMake(0.5, 0)];
+        [cap addLineToPoint:CGPointMake(12.7, 0)];
+        [cap addQuadCurveToPoint:CGPointMake(13.2, 0.5) controlPoint:CGPointMake(13.2, 0)];
+        [cap addLineToPoint:CGPointMake(13.2, 2.2)];
+        [cap addLineToPoint:CGPointMake(0, 2.2)];
+        [cap addLineToPoint:CGPointMake(0, 0.5)];
+        [cap addQuadCurveToPoint:CGPointMake(0.5, 0) controlPoint:CGPointMake(0, 0)];
+        [cap fill];
         UIBezierPath *body = [UIBezierPath bezierPath];
-        [body moveToPoint:CGPointMake(0, 3.2)];
-        [body addLineToPoint:CGPointMake(13, 3.2)];
-        [body addLineToPoint:CGPointMake(13, 5.4)];
-        [body addCurveToPoint:CGPointMake(9.9, 11.5) controlPoint1:CGPointMake(13, 7.8) controlPoint2:CGPointMake(9.9, 8.6)];
-        [body addLineToPoint:CGPointMake(9.9, 32)];
-        [body addQuadCurveToPoint:CGPointMake(7.9, 34) controlPoint:CGPointMake(9.9, 34)];
-        [body addLineToPoint:CGPointMake(5.1, 34)];
-        [body addQuadCurveToPoint:CGPointMake(3.1, 32) controlPoint:CGPointMake(3.1, 34)];
-        [body addLineToPoint:CGPointMake(3.1, 11.5)];
-        [body addCurveToPoint:CGPointMake(0, 5.4) controlPoint1:CGPointMake(3.1, 8.6) controlPoint2:CGPointMake(0, 7.8)];
+        [body moveToPoint:CGPointMake(0, 3.5)];
+        [body addLineToPoint:CGPointMake(13.2, 3.5)];
+        [body addLineToPoint:CGPointMake(13.2, 5.4)];
+        [body addCurveToPoint:CGPointMake(10.2, 11.7) controlPoint1:CGPointMake(13.2, 7.8) controlPoint2:CGPointMake(10.2, 9.0)];
+        [body addLineToPoint:CGPointMake(10.2, 32.8)];
+        [body addQuadCurveToPoint:CGPointMake(8.6, 34.4) controlPoint:CGPointMake(10.2, 34.4)];
+        [body addLineToPoint:CGPointMake(4.6, 34.4)];
+        [body addQuadCurveToPoint:CGPointMake(3.0, 32.8) controlPoint:CGPointMake(3.0, 34.4)];
+        [body addLineToPoint:CGPointMake(3.0, 11.7)];
+        [body addCurveToPoint:CGPointMake(0, 5.4) controlPoint1:CGPointMake(3.0, 9.0) controlPoint2:CGPointMake(0, 7.8)];
         [body closePath];
         [body fill];
         CGContextSetBlendMode(c, kCGBlendModeClear);
-        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(4.25, 13.2, 4.5, 7.5) cornerRadius:2.25] fill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(4.25, 13.4, 4.7, 7.6) cornerRadius:2.35] fill];
         CGContextSetBlendMode(c, kCGBlendModeNormal);
-        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(4.9, on ? 13.85 : 16.85, 3.2, 3.2)] fill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(5.1, on ? 14.25 : 17.15, 3.0, 3.0)] fill];
     }];
     return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
@@ -1167,7 +1181,77 @@ static bool CCIsModuleNamed(UIViewController *controller, NSString *name) {
     return false;
 }
 
+// The iOS 12 aeroplane, traced from the screenshot (23.2 x 21.3 pt in a 52 pt button).
+static UIImage *CCPlaneImage(void) {
+    static UIImage *image;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(23.2, 21.3)];
+        image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+            CGContextScaleCTM(context.CGContext, 0.1, 0.1);
+            UIBezierPath *path = [UIBezierPath bezierPath];
+            void (^line)(CGFloat, CGFloat) = ^(CGFloat x, CGFloat y) {
+                [path addLineToPoint:CGPointMake(x, y)];
+            };
+            void (^curve)(CGFloat, CGFloat, CGFloat, CGFloat) = ^(CGFloat cx, CGFloat cy, CGFloat x, CGFloat y) {
+                [path addQuadCurveToPoint:CGPointMake(x, y) controlPoint:CGPointMake(cx, cy)];
+            };
+            [path moveToPoint:CGPointMake(212, 127)];
+            line(152, 127); line(85, 209); curve(81, 213, 74, 213); line(66, 213); curve(58, 213, 61, 205);
+            line(92, 127); line(39, 127); line(7, 159); curve(0, 166, 0, 154);
+            line(0, 59); curve(0, 48, 8, 56); line(39, 87); line(92, 87);
+            line(63, 10); curve(59, 0, 69, 1); line(75, 1); curve(82, 2, 87, 8);
+            line(154, 87); line(212, 87);
+            [path addArcWithCenter:CGPointMake(212, 107) radius:20 startAngle:-M_PI_2 endAngle:M_PI_2 clockwise:YES];
+            [path closePath];
+            [[UIColor whiteColor] setFill];
+            [path fill];
+        }];
+        image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    });
+    return image;
+}
+
+static void CCHideGlyphs(UIView *view, UIView *keep) {
+    for (UIView *child in view.subviews) {
+        if (child == keep) continue;
+        if ([child isKindOfClass:[UIImageView class]] || [NSStringFromClass([child class]) containsString:@"PackageView"]) {
+            CCMask(child, true);
+        } else {
+            CCHideGlyphs(child, keep);
+        }
+    }
+}
+
+static void CCAirplane(UIView *button) {
+    bool airplane = false;
+    for (UIResponder *r = button.nextResponder; r && !airplane; r = r.nextResponder) {
+        airplane = [NSStringFromClass([r class]) containsString:@"Airplane"];
+    }
+    if (!airplane) return;
+    static char key;
+    UIImageView *plane = objc_getAssociatedObject(button, &key);
+    if (!plane) {
+        plane = [[UIImageView alloc] initWithImage:CCPlaneImage()];
+        objc_setAssociatedObject(button, &key, plane, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (plane.superview != button) [button addSubview:plane];
+    [button bringSubviewToFront:plane];
+    CCHideGlyphs(button, plane);
+    CGSize s = button.bounds.size;
+    CGFloat scale = MIN(s.width, s.height) / 52.0;
+    plane.bounds = CGRectMake(0, 0, 23.2 * scale, 21.3 * scale);
+    plane.center = CGPointMake(s.width / 2, s.height / 2);
+}
+
 %group Camera
+%hook CCUIRoundButton
+- (void)layoutSubviews {
+    %orig;
+    CCAirplane(self);
+}
+%end
+
 %hook CCUIButtonModuleViewController
 - (void)viewWillLayoutSubviews {
     %orig;
