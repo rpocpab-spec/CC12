@@ -405,56 +405,127 @@ static void CCRefresh(UIView *view);
 // ---------------------------------------------------------------- iOS 12 scrubber
 
 // A thin track with a small round knob. Dragging starts anywhere on the track
-// and moves the knob by the distance the finger travels.
+// and moves the knob by the distance the finger travels. Sizes and the spring
+// were measured from a screen recording of iOS 12.
 @interface CC12Scrubber : UISlider
 @property (nonatomic) CGFloat startX;
 @property (nonatomic) float startValue;
+@property (nonatomic, strong) UIView *knob;
+@property (nonatomic, strong) UIViewPropertyAnimator *spring;
+@property (nonatomic) bool grown;
+// The time labels under the track; the grown knob pushes them down.
+@property (nonatomic, weak) UILabel *leftLabel;
+@property (nonatomic, weak) UILabel *rightLabel;
 @end
 
 @implementation CC12Scrubber
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    // The slider's own thumb is invisible; a view that can be scaled stands in.
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(7, 7)];
+    UIImage *clear = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {}];
+    [self setThumbImage:clear forState:UIControlStateNormal];
+    [self setThumbImage:clear forState:UIControlStateHighlighted];
+    _knob = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 29, 29)];
+    _knob.backgroundColor = [UIColor whiteColor];
+    _knob.layer.cornerRadius = 14.5;
+    _knob.userInteractionEnabled = NO;
+    _knob.transform = CGAffineTransformMakeScale(7.0 / 29.0, 7.0 / 29.0);
+    [self addSubview:_knob];
+    return self;
+}
 - (CGRect)trackRectForBounds:(CGRect)bounds {
     return CGRectMake(0, CGRectGetMidY(bounds) - 1.5, bounds.size.width, 3);
 }
 - (CGRect)thumbRectForBounds:(CGRect)bounds trackRect:(CGRect)rect value:(float)value {
-    CGFloat d = self.highlighted ? 17 : 7;
     float span = self.maximumValue - self.minimumValue;
     CGFloat part = span > 0 ? (value - self.minimumValue) / span : 0;
-    return CGRectMake(rect.origin.x + part * (rect.size.width - d), CGRectGetMidY(rect) - d / 2, d, d);
+    return CGRectMake(rect.origin.x + part * (rect.size.width - 7), CGRectGetMidY(rect) - 3.5, 7, 7);
+}
+- (void)placeKnob {
+    if (!self.knob) return;
+    CGRect thumb = [self thumbRectForBounds:self.bounds trackRect:[self trackRectForBounds:self.bounds] value:self.value];
+    self.knob.center = CGPointMake(CGRectGetMidX(thumb), CGRectGetMidY(thumb));
+    [self bringSubviewToFront:self.knob];
+    [self dodgeLabels];
+}
+- (void)dodgeLabels {
+    UILabel *first = self.leftLabel, *second = self.rightLabel;
+    if (!first || !second) return;
+    for (UILabel *label in @[first, second]) {
+        bool left = label == first;
+        CGFloat x = [self convertPoint:self.knob.center toView:label.superview].x;
+        CGFloat text = label.intrinsicContentSize.width;
+        CGFloat edge = label.center.x + (left ? -1 : 1) * (label.bounds.size.width / 2 - text);
+        bool under = self.grown && (left ? x - 14.5 < edge + 5 : x + 14.5 > edge - 5);
+        CGFloat drop = under ? 9 : 0;
+        if (label.transform.ty == drop) continue;
+        [UIView animateWithDuration:0.15 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+            label.transform = CGAffineTransformMakeTranslation(0, drop);
+        } completion:nil];
+    }
+}
+- (void)grow:(bool)big {
+    self.grown = big;
+    [self.spring stopAnimation:YES];
+    UISpringTimingParameters *timing = [[UISpringTimingParameters alloc] initWithMass:1 stiffness:361 damping:27
+                                                                     initialVelocity:CGVectorMake(0, 0)];
+    self.spring = [[UIViewPropertyAnimator alloc] initWithDuration:0 timingParameters:timing];
+    CGFloat k = big ? 1.0 : 7.0 / 29.0;
+    __weak UIView *knob = self.knob;
+    [self.spring addAnimations:^{
+        knob.transform = CGAffineTransformMakeScale(k, k);
+    }];
+    [self.spring startAnimation];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self placeKnob];
+}
+- (void)setValue:(float)value {
+    [super setValue:value];
+    [self placeKnob];
+}
+- (void)setValue:(float)value animated:(BOOL)animated {
+    [super setValue:value animated:animated];
+    [self placeKnob];
+}
+- (void)setMaximumValue:(float)value {
+    [super setMaximumValue:value];
+    [self placeKnob];
 }
 - (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     self.startX = [touch locationInView:self].x;
     self.startValue = self.value;
     self.highlighted = YES;
-    [self setNeedsLayout];
+    [self grow:true];
+    [self dodgeLabels];
     return YES;
 }
 - (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     CGFloat moved = [touch locationInView:self].x - self.startX;
     self.value = self.startValue + moved / MAX(self.bounds.size.width, 1) * (self.maximumValue - self.minimumValue);
     [self sendActionsForControlEvents:UIControlEventValueChanged];
+    // The labels' text has just changed.
+    [self dodgeLabels];
     return YES;
 }
-- (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+- (void)letGo {
     self.highlighted = NO;
-    [self setNeedsLayout];
+    [self grow:false];
+    [self dodgeLabels];
+}
+- (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    [self letGo];
 }
 - (void)cancelTrackingWithEvent:(UIEvent *)event {
-    self.highlighted = NO;
-    [self setNeedsLayout];
+    [self letGo];
 }
 // Control Center's own swipes must not take the finger away.
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
     return gesture.view == self;
 }
 @end
-
-static UIImage *CCKnob(CGFloat size) {
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(size, size)];
-    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-        [[UIColor whiteColor] setFill];
-        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, size, size)] fill];
-    }];
-}
 
 static NSString *CCClock(double seconds) {
     long t = (long)MAX(seconds, 0);
@@ -547,14 +618,14 @@ static bool CCIsIdle(UIView *player) {
     _seek = [CC12Scrubber new];
     _seek.minimumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.95];
     _seek.maximumTrackTintColor = dim;
-    [_seek setThumbImage:CCKnob(7) forState:UIControlStateNormal];
-    [_seek setThumbImage:CCKnob(17) forState:UIControlStateHighlighted];
     [_seek addTarget:self action:@selector(seekMoved:) forControlEvents:UIControlEventValueChanged];
     [_seek addTarget:self action:@selector(seekEnded:)
         forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
     _elapsedLabel = [UILabel new];
     _remainingLabel = [UILabel new];
     _remainingLabel.textAlignment = NSTextAlignmentRight;
+    _seek.leftLabel = _elapsedLabel;
+    _seek.rightLabel = _remainingLabel;
     for (UILabel *label in @[_elapsedLabel, _remainingLabel]) {
         label.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
         label.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
@@ -670,8 +741,12 @@ static bool CCIsIdle(UIView *player) {
     self.separator.frame = CCCardRect(card, 0, 98, CCCardWidth, 0.5);
     self.progressLine.frame = CCCardRect(card, 25, 121, 267, 3);
     self.seek.frame = CCCardRect(card, 25, 104.5, 267, 36);
-    self.elapsedLabel.frame = CCCardRect(card, 25.5, 130, 90, 17);
-    self.remainingLabel.frame = CCCardRect(card, 199.5, 130, 90, 17);
+    // Placed by centre and size: the scrubber moves these with a transform.
+    CGRect elapsed = CCCardRect(card, 25.5, 130, 90, 17), remaining = CCCardRect(card, 199.5, 130, 90, 17);
+    self.elapsedLabel.bounds = CGRectMake(0, 0, elapsed.size.width, elapsed.size.height);
+    self.elapsedLabel.center = CGPointMake(CGRectGetMidX(elapsed), CGRectGetMidY(elapsed));
+    self.remainingLabel.bounds = CGRectMake(0, 0, remaining.size.width, remaining.size.height);
+    self.remainingLabel.center = CGPointMake(CGRectGetMidX(remaining), CGRectGetMidY(remaining));
     self.tile.frame = CCCardRect(card, CCCover.origin.x, CCCover.origin.y, CCCover.size.width, CCCover.size.height);
     self.appIcon.frame = CGRectInset(self.tile.bounds, 14 * k, 14 * k);
     self.routeLabel.font = [UIFont systemFontOfSize:10 * k weight:UIFontWeightMedium];
@@ -1217,22 +1292,30 @@ static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
 - (void)setColour:(UIColor *)colour animated:(bool)animated {
     CGColorRef old = self.disc.fillColor;
     if (animated) {
+        // How far the cut has covered the disc, every 1/30 s, matched to the visible
+        // area of the moon in a screen recording of iOS 12.
+        static const CGFloat covered[] = {0, 0.12, 0.32, 0.49, 0.62, 0.72, 0.81, 0.92, 1, 0.71, 0.56, 0.40,
+                                          0.28, 0.20, 0.135, 0.09, 0.063, 0.045, 0.032, 0.021, 0.012, 0.005, 0};
+        const int count = (int)(sizeof(covered) / sizeof(covered[0]));
+        CFTimeInterval duration = (count - 1) / 30.0;
+
         CAKeyframeAnimation *fill = [CAKeyframeAnimation animationWithKeyPath:@"fillColor"];
         fill.values = @[(__bridge id)old, (__bridge id)colour.CGColor];
-        fill.keyTimes = @[@0.0, @0.5, @1.0];
+        // The colour changes while nothing of the moon is left.
+        fill.keyTimes = @[@0.0, @(8.0 / (count - 1)), @1.0];
         fill.calculationMode = kCAAnimationDiscrete;
-        fill.duration = 0.37;
+        fill.duration = duration;
         [self.disc addAnimation:fill forKey:@"colour"];
 
-        id rest = (__bridge id)[self crescent].CGPath;
-        id gone = (__bridge id)[self pathCuttingX:0 y:0 radius:1.1].CGPath;
+        NSMutableArray *paths = [NSMutableArray array];
+        for (int i = 0; i < count; i++) {
+            CGFloat c = covered[i];
+            [paths addObject:(__bridge id)[self pathCuttingX:0.46 * (1 - c) y:-0.455 * (1 - c)
+                                                      radius:0.92 + 0.18 * c].CGPath];
+        }
         CAKeyframeAnimation *wipe = [CAKeyframeAnimation animationWithKeyPath:@"path"];
-        wipe.values = @[rest, gone, gone, rest];
-        wipe.keyTimes = @[@0.0, @0.43, @0.57, @1.0];
-        wipe.timingFunctions = @[[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn],
-                                 [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear],
-                                 [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]];
-        wipe.duration = 0.37;
+        wipe.values = paths;
+        wipe.duration = duration;
         [self.cut addAnimation:wipe forKey:@"wipe"];
     }
     [CATransaction begin];
