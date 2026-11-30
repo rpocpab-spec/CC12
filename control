@@ -1,8 +1,8 @@
 Package: com.example.cc12
 Name: CC12
-Version: 0.4.11
+Version: 0.4.12
 Architecture: iphoneos-arm64
-Description: iOS 12 style Control Center on iOS 17: classic media player, Focus and Screen Mirroring swapped, iOS 12 moon, camera, flashlight and mirroring, aeroplane icons and scrubber, iOS 13 player icons, no favourite star, no slider stretching.
+Description: iOS 12 style Control Center on iOS 17: classic media player, Focus and Screen Mirroring swapped, iOS 12 moon and mirroring icons and scrubber, iOS 13 player, camera, flashlight and aeroplane icons, no favourite star, no slider stretching.
 Maintainer: you
 Author: you
 Section: Tweaks
