@@ -1,5 +1,5 @@
 Package: com.example.cc12
-Name: CC12
+Name: CC13
 Version: 0.4.15
 Architecture: iphoneos-arm64
 Description: iOS 12 style Control Center on iOS 17: classic media player, Focus and Screen Mirroring swapped, iOS 12 moon and mirroring icons and scrubber, iOS 13 player, camera, flashlight and aeroplane icons, no favourite star, no slider stretching, a charging bolt to the right of the status bar battery, the iOS 13 AirPlay list inside the player card.
