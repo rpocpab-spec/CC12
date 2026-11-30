@@ -245,6 +245,116 @@ static CGRect CCCardRect(CGSize card, CGFloat x, CGFloat y, CGFloat width, CGFlo
     return CGRectMake(x * sx, y * sy, width * sx, height * sy);
 }
 
+// ---------------------------------------------------------------- iOS 12 player icons
+// Shapes and sizes are traced from the iOS 12 screenshot, in points.
+
+static UIImage *CCIcon(CGFloat width, CGFloat height, void (^draw)(CGContextRef context)) {
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(width, height)];
+    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [[UIColor whiteColor] set];
+        draw(context.CGContext);
+    }];
+    return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static void CCTriangle(CGContextRef c, CGPoint a, CGPoint tip, CGPoint b, CGFloat radius) {
+    CGContextMoveToPoint(c, (a.x + b.x) / 2, (a.y + b.y) / 2);
+    CGContextAddArcToPoint(c, a.x, a.y, tip.x, tip.y, radius);
+    CGContextAddArcToPoint(c, tip.x, tip.y, b.x, b.y, radius);
+    CGContextAddArcToPoint(c, b.x, b.y, a.x, a.y, radius);
+    CGContextClosePath(c);
+    CGContextFillPath(c);
+}
+
+// Centred on the button: the triangle sits 0.9 pt to the right, as in iOS 12.
+static UIImage *CCPlayImage(void) {
+    return CCIcon(34, 35, ^(CGContextRef c) {
+        CCTriangle(c, CGPointMake(3.45, 0.2), CGPointMake(33.85, 17.5), CGPointMake(3.45, 34.8), 1.5);
+    });
+}
+
+static UIImage *CCPauseImage(void) {
+    return CCIcon(26, 32, ^(CGContextRef c) {
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(1, 0, 8.5, 32) cornerRadius:1.5] fill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(16.5, 0, 8.5, 32) cornerRadius:1.5] fill];
+    });
+}
+
+static UIImage *CCSkipImage(bool forward) {
+    return CCIcon(29.9, 18.9, ^(CGContextRef c) {
+        if (forward) {
+            CGContextTranslateCTM(c, 29.9, 0);
+            CGContextScaleCTM(c, -1, 1);
+        }
+        // One path, so the overlapping tip does not show.
+        CGContextMoveToPoint(c, 0, 9.45);
+        CGContextAddLineToPoint(c, 15.0, 0.15);
+        CGContextAddArcToPoint(c, 15.35, 0, 15.35, 9, 0.4);
+        CGContextAddLineToPoint(c, 15.35, 9.22);
+        CGContextAddLineToPoint(c, 29.5, 0.15);
+        CGContextAddArcToPoint(c, 29.9, 0, 29.9, 9, 0.4);
+        CGContextAddArcToPoint(c, 29.9, 18.9, 15, 9.45, 0.4);
+        CGContextAddLineToPoint(c, 15.35, 9.68);
+        CGContextAddArcToPoint(c, 15.35, 18.9, 0, 9.45, 0.4);
+        CGContextClosePath(c);
+        CGContextFillPath(c);
+    });
+}
+
+// Three rings and a triangle; the image centre is the centre of the round button.
+static UIImage *CCAirPlayImage(void) {
+    return CCIcon(20, 20, ^(CGContextRef c) {
+        CGFloat radii[3] = {2.84, 5.58, 8.27};
+        CGFloat ends[3] = {38, 45, 47};
+        for (int i = 0; i < 3; i++) {
+            CGFloat angle = ends[i] * M_PI / 180;
+            UIBezierPath *ring = [UIBezierPath bezierPathWithArcCenter:CGPointMake(9.7, 9.3) radius:radii[i]
+                                                           startAngle:M_PI - angle endAngle:angle clockwise:YES];
+            ring.lineWidth = 1.5;
+            [ring stroke];
+        }
+        CCTriangle(c, CGPointMake(2.85, 19.35), CGPointMake(10, 11.2), CGPointMake(17.15, 19.35), 0.4);
+    });
+}
+
+static UIImage *CCSpeakerImage(bool waves) {
+    return CCIcon(waves ? 14.5 : 6.3, 13, ^(CGContextRef c) {
+        UIBezierPath *body = [UIBezierPath bezierPath];
+        [body moveToPoint:CGPointMake(0, 4.85)];
+        [body addLineToPoint:CGPointMake(1.75, 4.85)];
+        [body addLineToPoint:CGPointMake(6.2, 1.8)];
+        [body addLineToPoint:CGPointMake(6.2, 11.2)];
+        [body addLineToPoint:CGPointMake(1.75, 8.15)];
+        [body addLineToPoint:CGPointMake(0, 8.15)];
+        [body closePath];
+        body.lineWidth = 0.3;
+        body.lineJoinStyle = kCGLineJoinRound;
+        [body fill];
+        [body stroke];
+        if (!waves) return;
+        CGFloat radii[3] = {3.4, 6.35, 9.1};
+        CGFloat ends[3] = {44, 40, 38};
+        for (int i = 0; i < 3; i++) {
+            CGFloat angle = ends[i] * M_PI / 180;
+            UIBezierPath *wave = [UIBezierPath bezierPathWithArcCenter:CGPointMake(4.85, 6.5) radius:radii[i]
+                                                            startAngle:-angle endAngle:angle clockwise:YES];
+            wave.lineWidth = 0.95;
+            wave.lineCapStyle = kCGLineCapRound;
+            [wave stroke];
+        }
+    });
+}
+
+static UIImage *CCScaled(UIImage *image, CGFloat k) {
+    if (fabs(k - 1) < 0.01) return image;
+    CGSize size = CGSizeMake(image.size.width * k, image.size.height * k);
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    UIImage *scaled = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
+    }];
+    return [scaled imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
 @interface CC12Overlay : UIView
 @property (nonatomic, weak) MRUNowPlayingView *player;
 @property (nonatomic, strong) UIView *separator;
@@ -283,6 +393,7 @@ static bool CCIsIdle(UIView *player) {
     _separator.backgroundColor = dim;
     _progressLine = [UIView new];
     _progressLine.backgroundColor = dim;
+    _progressLine.layer.cornerRadius = 1.5;
     _routeLabel = [UILabel new];
     _routeLabel.text = @"iPhone";
     _routeLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
@@ -300,7 +411,7 @@ static bool CCIsIdle(UIView *player) {
     _low = [UIImageView new];
     _high = [UIImageView new];
     for (UIImageView *icon in @[_low, _high]) {
-        icon.tintColor = [UIColor colorWithWhite:1.0 alpha:0.6];
+        icon.tintColor = [UIColor colorWithWhite:1.0 alpha:0.85];
         icon.contentMode = UIViewContentModeCenter;
     }
     // Idle cover: the Music icon installed on the device on a light tile.
@@ -356,8 +467,7 @@ static bool CCIsIdle(UIView *player) {
     CGRect circle = CCCardRect(card, 274.5, 48.5, 0, 0);
     self.airPlay.frame = CGRectMake(circle.origin.x - d / 2, circle.origin.y - d / 2, d, d);
     self.airPlay.layer.cornerRadius = d / 2;
-    UIImageSymbolConfiguration *air = [UIImageSymbolConfiguration configurationWithPointSize:d * 0.5 weight:UIImageSymbolWeightMedium];
-    [self.airPlay setImage:[UIImage systemImageNamed:@"airplayaudio" withConfiguration:air] forState:UIControlStateNormal];
+    [self.airPlay setImage:CCScaled(CCAirPlayImage(), k) forState:UIControlStateNormal];
 
     CGFloat knob = round(25 * k);
     static CGFloat thumbSize;
@@ -374,9 +484,8 @@ static bool CCIsIdle(UIView *player) {
     [self.volume setThumbImage:thumb forState:UIControlStateHighlighted];
     self.volume.frame = CCCardRect(card, 40, 286, 226, 36);
 
-    UIImageSymbolConfiguration *small = [UIImageSymbolConfiguration configurationWithPointSize:11 * k];
-    self.low.image = [UIImage systemImageNamed:@"speaker.fill" withConfiguration:small];
-    self.high.image = [UIImage systemImageNamed:@"speaker.wave.2.fill" withConfiguration:small];
+    self.low.image = CCScaled(CCSpeakerImage(false), k);
+    self.high.image = CCScaled(CCSpeakerImage(true), k);
     self.low.frame = CCCardRect(card, 5, 289, 40, 30);
     self.high.frame = CCCardRect(card, 264, 289, 40, 30);
 }
@@ -396,6 +505,81 @@ static void CCSetButton(UIView *button, CGFloat dx, CGFloat scale) {
     objc_setAssociatedObject(button, &CCShiftKey, fabs(dx) > 0.5 ? @(dx) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+static void CCHideGlyphs(UIView *view, UIView *keep);
+static void CCRefresh(UIView *view);
+
+static bool CCPlaying;
+static __weak UIView *CCPlayButton;
+
+static void CCQueryPlaying(void) {
+    static void (*query)(dispatch_queue_t, void (^)(unsigned char));
+    if (!query) {
+        void *remote = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
+        if (remote) query = (void (*)(dispatch_queue_t, void (^)(unsigned char)))
+            dlsym(remote, "MRMediaRemoteGetNowPlayingApplicationIsPlaying");
+    }
+    if (!query) return;
+    query(dispatch_get_main_queue(), ^(unsigned char playing) {
+        if (CCPlaying == (playing != 0)) return;
+        CCPlaying = playing != 0;
+        if (CCPlayButton) CCRefresh(CCPlayButton);
+    });
+}
+
+// Draws the iOS 12 icon over a transport button. Returns false for buttons that
+// show something else (skip 15 seconds, stop), which keep the system icon.
+static bool CCGlyph(UIView *button, NSUInteger position) {
+    static char key;
+    UIImageView *icon = objc_getAssociatedObject(button, &key);
+    __block NSString *name = @"";
+    CCWalk(button, ^(UIView *view) {
+        if (view == icon || view.hidden || view.alpha < 0.01 || ![view isKindOfClass:[UIImageView class]]) return;
+        UIImage *image = ((UIImageView *)view).image;
+        if (image) name = [image.description lowercaseString];
+    });
+    if ([name containsString:@"gobackward"] || [name containsString:@"goforward"] || [name containsString:@"stop.fill"]) {
+        if (icon) {
+            icon.hidden = YES;
+            CCWalk(button, ^(UIView *view) { if (view != button) CCMask(view, false); });
+        }
+        return false;
+    }
+    UIImage *image;
+    if (position == 1) {
+        static char observed;
+        CCPlayButton = button;
+        if (!objc_getAssociatedObject(button, &observed)) {
+            objc_setAssociatedObject(button, &observed, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCQueryPlaying();
+        }
+        bool pause = [name containsString:@"pause"] || (![name containsString:@"play"] && CCPlaying);
+        static UIImage *playImage, *pauseImage;
+        if (!playImage) playImage = CCPlayImage();
+        if (!pauseImage) pauseImage = CCPauseImage();
+        image = pause ? pauseImage : playImage;
+    } else {
+        static UIImage *back, *forward;
+        if (!back) back = CCSkipImage(false);
+        if (!forward) forward = CCSkipImage(true);
+        image = position == 0 ? back : forward;
+    }
+    if (!icon) {
+        icon = [UIImageView new];
+        icon.tintColor = [UIColor whiteColor];
+        icon.userInteractionEnabled = NO;
+        objc_setAssociatedObject(button, &key, icon, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (icon.superview != button) [button addSubview:icon];
+    CCHideGlyphs(button, icon);
+    icon.hidden = NO;
+    if (icon.image != image) icon.image = image;
+    UIControl *control = (UIControl *)button;
+    icon.alpha = control.enabled && control.userInteractionEnabled ? 1.0 : 0.28;
+    icon.bounds = CGRectMake(0, 0, image.size.width, image.size.height);
+    icon.center = CGPointMake(CGRectGetMidX(button.bounds), CGRectGetMidY(button.bounds));
+    return true;
+}
+
 // Moves the drawing rather than the frame: iOS keeps resetting button frames.
 static void CCTransport(MRUNowPlayingTransportControlsView *controls, UIView *root, CGFloat leftX, CGFloat rightX,
                         CGFloat centerScale, CGFloat sideScale) {
@@ -409,7 +593,10 @@ static void CCTransport(MRUNowPlayingTransportControlsView *controls, UIView *ro
         if ((id)button == [NSNull null] || !button.superview) continue;
         CGFloat column = [root convertPoint:button.center fromView:button.superview].x;
         CGFloat dx = leftX > 0 ? width * [fractions[i] doubleValue] - column : 0;
-        CCSetButton(button, dx, i == 1 ? centerScale : sideScale);
+        CGFloat scale = i == 1 ? centerScale : sideScale;
+        // The compact module shows the same icons a quarter larger.
+        if (CCGlyph(button, i)) scale = centerScale > 1.2 ? 1.25 : 1.0;
+        CCSetButton(button, dx, scale);
     }
 }
 
@@ -675,6 +862,14 @@ static void CCRefresh(UIView *view) {
         }
     }
     return %orig;
+}
+%end
+
+%hook MRUTransportButton
+- (void)layoutSubviews {
+    %orig;
+    CCRefresh(self);
+    if (self == CCPlayButton) CCQueryPlaying();
 }
 %end
 
@@ -1285,6 +1480,10 @@ static void CCAirplane(UIView *button) {
         %init(Grid);
         %init(Modules);
         %init(Camera);
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:@"kMRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification"
+                        object:nil queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) { CCQueryPlaying(); }];
     } else {
         %init(Fluid);
     }
