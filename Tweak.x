@@ -58,6 +58,7 @@ typedef struct { CCPoint origin; CCSize size; } CCRect;
 @interface MRUControlCenterRouteButton : UIControl
 @end
 @interface MRUTransportButton : UIButton
+- (UIView *)backgroundView;
 @end
 @interface CCUIButtonModuleViewController : UIViewController
 - (UIView *)buttonView;
@@ -422,6 +423,8 @@ static UIImage *CCScaled(UIImage *image, CGFloat k) {
 }
 
 static bool CCPlaying;
+// Until this moment the icon shows what was just tapped: the player answers late.
+static CFTimeInterval CCPlayHold;
 static void CCRefresh(UIView *view);
 
 // ---------------------------------------------------------------- iOS 12 scrubber
@@ -555,7 +558,191 @@ static NSString *CCClock(double seconds) {
     return [NSString stringWithFormat:@"%ld:%02ld", t / 60, t % 60];
 }
 
+// ---------------------------------------------------------------- iOS 13 list of outputs
+
+// The list iOS 13.4.1 shows inside the player card (MPAVRoutingViewController in
+// MediaControls): rows of 52 pt, a 28 pt icon 24 pt from the left, text 16 pt after it,
+// separators from 69 pt, a 50 % black selection and a checkmark on the output in use.
+// iOS 17 presents its own list instead, and that presentation hung SpringBoard under
+// the iOS 12 card, so it is never opened here: only the routing controller is asked.
+
+static NSString *CCRouteText(id route, NSString *name) {
+    SEL get = NSSelectorFromString(name);
+    if (![route respondsToSelector:get]) return nil;
+    id value = ((id (*)(id, SEL))objc_msgSend)(route, get);
+    return [value isKindOfClass:[NSString class]] ? value : nil;
+}
+
+static bool CCRouteFlag(id route, NSString *name) {
+    SEL get = NSSelectorFromString(name);
+    return [route respondsToSelector:get] && ((BOOL (*)(id, SEL))objc_msgSend)(route, get);
+}
+
+static UIImage *CCRouteIcon(id route) {
+    NSString *name = [CCRouteText(route, @"routeName") lowercaseString] ?: @"";
+    NSString *asset = @"speaker", *symbol = @"hifispeaker.fill";
+    if (CCRouteFlag(route, @"isDeviceRoute") || CCRouteFlag(route, @"isDeviceSpeakerRoute")) {
+        asset = @"iphone"; symbol = @"iphone";
+    } else if ([name containsString:@"airpods"]) {
+        asset = @"airpods"; symbol = @"airpods";
+    } else if ([name containsString:@"homepod"]) {
+        asset = @"homePod"; symbol = @"homepod.fill";
+    } else if ([name containsString:@"apple tv"] || [name containsString:@"appletv"]) {
+        asset = @"appleTV"; symbol = @"appletv.fill";
+    } else if (!CCRouteFlag(route, @"isAirPlayRoute")) {
+        asset = @"genericBluetooth"; symbol = @"headphones";
+    }
+    UIImage *image = [UIImage imageWithContentsOfFile:
+        [NSString stringWithFormat:@"/var/jb/Library/OldWallpaper15/Routes/%@@2x.png", asset]];
+    if (!image) image = [UIImage systemImageNamed:symbol];
+    return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+@interface CC13RouteCell : UITableViewCell
+@end
+
+@implementation CC13RouteCell
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat h = self.contentView.bounds.size.height, w = self.contentView.bounds.size.width;
+    self.imageView.frame = CGRectMake(24, (h - 28) / 2, 28, 28);
+    CGFloat x = 68, width = w - x - 8;
+    if (self.detailTextLabel.text.length) {
+        CGFloat top = ceil(self.textLabel.font.lineHeight), bottom = ceil(self.detailTextLabel.font.lineHeight);
+        CGFloat y = (h - top - bottom) / 2;
+        self.textLabel.frame = CGRectMake(x, y, width, top);
+        self.detailTextLabel.frame = CGRectMake(x, y + top, width, bottom);
+    } else {
+        self.textLabel.frame = CGRectMake(x, 0, width, h);
+    }
+}
+@end
+
+@interface CC13Routes : UITableView <UITableViewDataSource, UITableViewDelegate>
+- (void)start;
+- (void)stop;
+@end
+
+@implementation CC13Routes {
+    id _controller;
+    NSArray *_routes;
+    NSTimer *_poll;
+    NSString *_chosen;
+    CFTimeInterval _chosenAt;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame style:UITableViewStylePlain])) return nil;
+    self.dataSource = self;
+    self.delegate = self;
+    self.backgroundColor = [UIColor clearColor];
+    self.rowHeight = 52;
+    self.separatorInset = UIEdgeInsetsMake(0, 69, 0, 0);
+    self.separatorColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.tableFooterView = [UIView new];
+    return self;
+}
+
+- (void)start {
+    if (!_controller) {
+        Class cls = NSClassFromString(@"MPAVRoutingController");
+        SEL make = NSSelectorFromString(@"initWithName:");
+        if (![cls instancesRespondToSelector:make]) return;
+        _controller = ((id (*)(id, SEL, NSString *))objc_msgSend)([cls alloc], make, @"CC12");
+    }
+    SEL mode = NSSelectorFromString(@"setDiscoveryMode:");
+    if ([_controller respondsToSelector:mode]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(_controller, mode, 3);
+    [_poll invalidate];
+    __weak CC13Routes *weakSelf = self;
+    _poll = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+        CC13Routes *list = weakSelf;
+        if (!list) [timer invalidate];
+        else if (!list.window) [list stop];
+        else [list fetch];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_poll forMode:NSRunLoopCommonModes];
+    [self fetch];
+}
+
+- (void)stop {
+    [_poll invalidate];
+    _poll = nil;
+    SEL mode = NSSelectorFromString(@"setDiscoveryMode:");
+    if ([_controller respondsToSelector:mode]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(_controller, mode, 0);
+}
+
+- (void)fetch {
+    SEL ask = NSSelectorFromString(@"fetchAvailableRoutesWithCompletionQueue:completionHandler:");
+    if (![_controller respondsToSelector:ask]) return;
+    __weak CC13Routes *weakSelf = self;
+    void (^done)(NSArray *) = ^(NSArray *routes) {
+        CC13Routes *list = weakSelf;
+        if (list && [routes isKindOfClass:[NSArray class]]) [list show:routes];
+    };
+    ((void (*)(id, SEL, dispatch_queue_t, id))objc_msgSend)(_controller, ask, dispatch_get_main_queue(), done);
+}
+
+- (void)show:(NSArray *)routes {
+    if (self.tracking || self.decelerating) return;
+    _routes = routes;
+    [self reloadData];
+}
+
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
+    return _routes.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [table dequeueReusableCellWithIdentifier:@"route"];
+    if (!cell) {
+        cell = [[CC13RouteCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"route"];
+        cell.backgroundColor = [UIColor clearColor];
+        cell.textLabel.textColor = [UIColor whiteColor];
+        cell.textLabel.font = [UIFont systemFontOfSize:17];
+        cell.detailTextLabel.textColor = [UIColor lightGrayColor];
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
+        cell.imageView.contentMode = UIViewContentModeCenter;
+        cell.imageView.tintColor = [UIColor whiteColor];
+        cell.tintColor = [UIColor whiteColor];
+        UIView *selected = [UIView new];
+        selected.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
+        cell.selectedBackgroundView = selected;
+    }
+    id route = _routes[path.row];
+    cell.textLabel.text = CCRouteText(route, @"routeName");
+    cell.imageView.image = CCRouteIcon(route);
+    // The tapped row is marked at once; the controller confirms it a little later.
+    bool picked = CCRouteFlag(route, @"isPicked");
+    if (_chosen && CACurrentMediaTime() - _chosenAt < 4)
+        picked = [_chosen isEqualToString:CCRouteText(route, @"routeUID") ?: @""];
+    cell.accessoryType = picked ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    if (path.row >= (NSInteger)_routes.count) return;
+    id route = _routes[path.row];
+    SEL pick = NSSelectorFromString(@"pickRoute:withPassword:completion:");
+    if (![_controller respondsToSelector:pick]) return;
+    _chosen = CCRouteText(route, @"routeUID");
+    _chosenAt = CACurrentMediaTime();
+    void (^done)(void) = ^{};
+    ((void (*)(id, SEL, id, id, id))objc_msgSend)(_controller, pick, route, nil, done);
+    [self reloadData];
+}
+
+@end
+
+// Set while the small module is being opened to show the list.
+static CFTimeInterval CCWantRoutes;
+
 @interface CC12Overlay : UIView
+@property (nonatomic, strong) CC13Routes *routes;
+@property (nonatomic, strong) UIView *routesLine;
+@property (nonatomic) bool picking;
+- (void)setPicking:(bool)picking animated:(bool)animated;
 @property (nonatomic, weak) MRUNowPlayingView *player;
 @property (nonatomic, strong) UIView *separator;
 @property (nonatomic, strong) UIView *progressLine;
@@ -667,7 +854,38 @@ static bool CCIsIdle(UIView *player) {
 }
 
 - (void)routeTapped:(UIButton *)sender {
-    [CCPlayerController(self.player) didSelectRoutingButton:sender];
+    [self setPicking:!self.picking animated:true];
+}
+
+// As -[MediaControlsParentContainerView _setRoutingPickerVisible:animated:] of iOS 13: the list
+// takes the place of the time and transport controls with a 0.25 s crossfade.
+- (void)setPicking:(bool)picking animated:(bool)animated {
+    if (_picking == picking) return;
+    void (^change)(void) = ^{
+        self->_picking = picking;
+        if (picking) {
+            if (!self.routes) {
+                self.routes = [[CC13Routes alloc] initWithFrame:CGRectZero];
+                self.routesLine = [UIView new];
+                self.routesLine.backgroundColor = self.separator.backgroundColor;
+                [self addSubview:self.routes];
+                [self addSubview:self.routesLine];
+                [self setNeedsLayout];
+                [self layoutIfNeeded];
+            }
+            [self.routes start];
+        } else {
+            [self.routes stop];
+        }
+        self.routes.hidden = self.routesLine.hidden = !picking;
+        if (self.player) CCRefresh(self.player);
+    };
+    UIView *card = self.player ?: (UIView *)self;
+    if (animated) {
+        [UIView transitionWithView:card duration:0.25
+                           options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionAllowUserInteraction
+                        animations:change completion:nil];
+    } else change();
 }
 
 - (void)didMoveToWindow {
@@ -761,6 +979,9 @@ static bool CCIsIdle(UIView *player) {
     CGSize card = self.bounds.size;
     CGFloat w = card.width, k = w / CCCardWidth;
     self.separator.frame = CCCardRect(card, 0, 98, CCCardWidth, 0.5);
+    // Between the header and the volume slider.
+    self.routes.frame = CCCardRect(card, 0, 98.5, CCCardWidth, 179);
+    self.routesLine.frame = CCCardRect(card, 0, 277.5, CCCardWidth, 0.5);
     self.progressLine.frame = CCCardRect(card, 25, 121, 267, 3);
     self.seek.frame = CCCardRect(card, 25, 104.5, 267, 36);
     // Placed by centre and size: the scrubber moves these with a transform.
@@ -820,6 +1041,9 @@ static void CCSetButton(UIView *button, CGFloat dx, CGFloat scale) {
 
 static void CCHideGlyphs(UIView *view, UIView *keep);
 static __weak UIView *CCPlayButton;
+static char CCIconKey;
+static char CCPauseKey;
+static char CCPressKey;
 
 static void CCQueryPlaying(void) {
     static void (*query)(dispatch_queue_t, void (^)(unsigned char));
@@ -830,6 +1054,7 @@ static void CCQueryPlaying(void) {
     }
     if (!query) return;
     query(dispatch_get_main_queue(), ^(unsigned char playing) {
+        if (CACurrentMediaTime() < CCPlayHold) return;
         if (CCPlaying == (playing != 0)) return;
         CCPlaying = playing != 0;
         if (CCPlayButton) CCRefresh(CCPlayButton);
@@ -839,8 +1064,7 @@ static void CCQueryPlaying(void) {
 // Draws the old icon over a transport button. Returns false for buttons that
 // show something else (skip 15 seconds, stop), which keep the system icon.
 static bool CCGlyph(UIView *button, NSUInteger position) {
-    static char key;
-    UIImageView *icon = objc_getAssociatedObject(button, &key);
+    UIImageView *icon = objc_getAssociatedObject(button, &CCIconKey);
     __block NSString *name = @"";
     CCWalk(button, ^(UIView *view) {
         if (view == icon || view.hidden || view.alpha < 0.01 || ![view isKindOfClass:[UIImageView class]]) return;
@@ -861,8 +1085,22 @@ static bool CCGlyph(UIView *button, NSUInteger position) {
         if (!objc_getAssociatedObject(button, &observed)) {
             objc_setAssociatedObject(button, &observed, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             CCQueryPlaying();
+            __weak UIView *weakButton = button;
+            [(UIControl *)button addAction:[UIAction actionWithHandler:^(UIAction *action) {
+                UIView *tapped = weakButton;
+                if (!tapped || tapped != CCPlayButton) return;
+                CCPlaying = ![objc_getAssociatedObject(tapped, &CCPauseKey) boolValue];
+                CCPlayHold = CACurrentMediaTime() + 1.5;
+                CCRefresh(tapped);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    CCQueryPlaying();
+                    if (weakButton) CCRefresh(weakButton);
+                });
+            }] forControlEvents:UIControlEventTouchUpInside];
         }
         bool pause = [name containsString:@"pause"] || (![name containsString:@"play"] && CCPlaying);
+        if (CACurrentMediaTime() < CCPlayHold) pause = CCPlaying;
+        objc_setAssociatedObject(button, &CCPauseKey, @(pause), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         static UIImage *playImage, *pauseImage;
         if (!playImage) playImage = CCPlayImage();
         if (!pauseImage) pauseImage = CCPauseImage();
@@ -877,7 +1115,7 @@ static bool CCGlyph(UIView *button, NSUInteger position) {
         icon = [UIImageView new];
         icon.tintColor = [UIColor whiteColor];
         icon.userInteractionEnabled = NO;
-        objc_setAssociatedObject(button, &key, icon, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(button, &CCIconKey, icon, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (icon.superview != button) [button addSubview:icon];
     CCHideGlyphs(button, icon);
@@ -925,17 +1163,15 @@ static UILabel *CCMiniTitle(UIView *root) {
 }
 
 static char CCRouteKey;
+static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view);
 
-// Opens the list of outputs the way the hidden iOS 17 button would.
+// Opens the expanded card with the list of outputs showing, as iOS 13 does.
 static void CCOpenRoutes(UIView *root) {
-    __block UIControl *system = nil;
-    __block UIView *player = nil;
-    CCWalk(root, ^(UIView *view) {
-        if ([view isKindOfClass:NSClassFromString(@"MRUControlCenterRouteButton")]) system = (UIControl *)view;
-        if ([view isKindOfClass:NSClassFromString(@"MRUNowPlayingView")]) player = view;
-    });
-    if (system.allTargets.count) [system sendActionsForControlEvents:UIControlEventTouchUpInside];
-    else if (player) [CCPlayerController(player) didSelectRoutingButton:system];
+    UIViewController *module = (UIViewController *)CCModuleOf(root);
+    SEL expand = NSSelectorFromString(@"expandModule");
+    if (![module respondsToSelector:expand]) return;
+    CCWantRoutes = CACurrentMediaTime();
+    ((void (*)(id, SEL))objc_msgSend)(module, expand);
 }
 
 // The AirPlay glyph of the small module is the Core Animation package iOS 13 shows there
@@ -1036,6 +1272,7 @@ static void CCHideLeading(MRUNowPlayingTransportControlsView *controls) {
 static void CCCompact(MRUNowPlayingView *player, UIView *root) {
     CGSize s = root.bounds.size;
     CC12Overlay *overlay = objc_getAssociatedObject(player, &CCOverlayKey);
+    [overlay setPicking:false animated:false];
     overlay.hidden = YES;
     MRUNowPlayingHeaderView *header = [player headerView];
     CCMask([header routingButton], true);
@@ -1173,6 +1410,17 @@ static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
     CCMask(volume, true);
     UISlider *real = [volume slider];
     if (real && !overlay.volume.tracking) overlay.volume.value = real.value;
+
+    if (CCWantRoutes > 0 && CACurrentMediaTime() - CCWantRoutes < 2) {
+        CCWantRoutes = 0;
+        [overlay setPicking:true animated:false];
+    }
+    if (overlay.picking) {
+        CCMask(time, true);
+        CCMask(transport, true);
+        overlay.seek.hidden = overlay.elapsedLabel.hidden = overlay.remainingLabel.hidden = YES;
+        overlay.progressLine.hidden = YES;
+    }
 }
 
 // iOS 12 has no "add to favourites" star: hides whatever button draws one.
@@ -1237,6 +1485,30 @@ static void CCRefresh(UIView *view) {
     });
 }
 
+// As -[MediaControlsTransportButton setHighlighted:] of iOS 13.4.1: the glyph shrinks to 0.8
+// in 0.2 s and comes back in 0.47 s, both with "allow user interaction".
+static void CCPress(UIView *button, bool down) {
+    NSMutableArray *glyphs = [NSMutableArray array];
+    UIView *own = objc_getAssociatedObject(button, &CCIconKey);
+    if (own && !own.hidden) [glyphs addObject:own];
+    else {
+        if (((UIButton *)button).imageView) [glyphs addObject:((UIButton *)button).imageView];
+        id package = CCIvar(button, "_packageView");
+        if ([package isKindOfClass:[UIView class]]) [glyphs addObject:package];
+    }
+    NSTimeInterval wait = 0;
+    if (down) {
+        objc_setAssociatedObject(button, &CCPressKey, @(CACurrentMediaTime()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else {
+        // A touch that arrives and ends at once would otherwise show nothing.
+        double held = CACurrentMediaTime() - [objc_getAssociatedObject(button, &CCPressKey) doubleValue];
+        if (held < 0.15) wait = 0.15 - held;
+    }
+    [UIView animateWithDuration:down ? 0.2 : 0.47 delay:wait options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        for (UIView *glyph in glyphs) glyph.transform = down ? CGAffineTransformMakeScale(0.8, 0.8) : CGAffineTransformIdentity;
+    } completion:nil];
+}
+
 %group Player
 %hook MRUControlCenterViewController
 // The iOS 12 card is much shorter than the iOS 17 one.
@@ -1252,6 +1524,11 @@ static void CCRefresh(UIView *view) {
 }
 - (void)didTransitionToExpandedContentMode:(bool)expanded {
     %orig;
+    if (!expanded) {
+        CCWalk(self.view, ^(UIView *view) {
+            if ([view isKindOfClass:[CC12Overlay class]]) [(CC12Overlay *)view setPicking:false animated:false];
+        });
+    }
     CCRefresh(self.view);
 }
 %end
@@ -1312,8 +1589,21 @@ static void CCRefresh(UIView *view) {
 %hook MRUTransportButton
 - (void)layoutSubviews {
     %orig;
+    if (CCAncestor(self, @"MRUControlCenterView")) CCMask([self backgroundView], true);
     CCRefresh(self);
     if (self == CCPlayButton) CCQueryPlaying();
+}
+- (void)setShowHighlightCircle:(bool)show {
+    %orig(CCAncestor(self, @"MRUControlCenterView") ? false : show);
+}
+// The iOS 17 reaction to a finger (a circle, a smaller button) is not run in Control Center.
+- (void)updateHighlighted {
+    if (!CCAncestor(self, @"MRUControlCenterView")) %orig;
+}
+- (void)setHighlighted:(BOOL)highlighted {
+    BOOL was = self.highlighted;
+    %orig;
+    if (was != highlighted && CCAncestor(self, @"MRUControlCenterView")) CCPress(self, highlighted);
 }
 %end
 
@@ -1965,17 +2255,100 @@ static void CCAirplane(UIView *button) {
 %end
 
 // ----------------------------------------------------------------
+// The brightness screen of the flashlight draws its own iOS 17 glyph above the slider
+// (CCUIFlashlightBackgroundViewController): it is hidden and the iOS 13 one put in its place.
+
+static void CCFindGlyph(UIView *view, NSMutableArray *found, UIView *own) {
+    for (UIView *child in view.subviews) {
+        if (child == own) continue;
+        bool glyph = [child isKindOfClass:[UIImageView class]] ||
+            [NSStringFromClass([child class]) containsString:@"PackageView"];
+        CGSize size = child.bounds.size;
+        if (glyph && size.width < 160 && size.height < 160) [found addObject:child];
+        else CCFindGlyph(child, found, own);
+    }
+}
+
+static void CCTorchGlyph(UIViewController *controller) {
+    UIView *root = controller.viewIfLoaded;
+    if (!root) return;
+    static char key;
+    UIImageView *icon = objc_getAssociatedObject(controller, &key);
+    NSMutableArray *glyphs = [NSMutableArray array];
+    CCFindGlyph(root, glyphs, icon);
+    UIView *system = nil;
+    for (UIView *glyph in glyphs) {
+        CCMask(glyph, true);
+        if (!system && glyph.bounds.size.width > 1) system = glyph;
+    }
+    if (!system) return;
+    if (!icon) {
+        icon = [UIImageView new];
+        icon.tintColor = [UIColor whiteColor];
+        icon.userInteractionEnabled = NO;
+        objc_setAssociatedObject(controller, &key, icon, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (icon.superview != system.superview) [system.superview addSubview:icon];
+    float level = 0;
+    Class flash = NSClassFromString(@"SBUIFlashlightController");
+    SEL shared = NSSelectorFromString(@"sharedInstance"), read = NSSelectorFromString(@"level");
+    if ([flash respondsToSelector:shared]) {
+        id light = ((id (*)(Class, SEL))objc_msgSend)(flash, shared);
+        if ([light respondsToSelector:read]) level = [[light valueForKey:@"level"] floatValue];
+    }
+    UIImage *image = CCFlashlightImage(level > 0);
+    if (icon.image != image) icon.image = image;
+    // The size the module button draws it at, scaled the way the expanded system glyph is.
+    CGFloat k = MAX(1.0, system.bounds.size.height / MAX(image.size.height, 1));
+    k = MIN(k, 1.6);
+    icon.bounds = CGRectMake(0, 0, image.size.width * k, image.size.height * k);
+    icon.center = system.center;
+}
+
+%group Torch
+%hook CCUIFlashlightBackgroundViewController
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    UIViewController *controller = (UIViewController *)self;
+    CCTorchGlyph(controller);
+    // The knob of the glyph follows the level set with the slider while the screen is open.
+    static char timerKey;
+    [objc_getAssociatedObject(controller, &timerKey) invalidate];
+    __weak UIViewController *weakController = controller;
+    __block bool shown = false;
+    __block int waited = 0;
+    NSTimer *follow = [NSTimer timerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *timer) {
+        UIViewController *open = weakController;
+        if (open.viewIfLoaded.window) {
+            shown = true;
+            CCTorchGlyph(open);
+        } else if (!open || shown || ++waited > 40) {
+            [timer invalidate];
+        }
+    }];
+    objc_setAssociatedObject(controller, &timerKey, follow, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [[NSRunLoop mainRunLoop] addTimer:follow forMode:NSRunLoopCommonModes];
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    CCTorchGlyph((UIViewController *)self);
+}
+%end
+%end
+
+// ----------------------------------------------------------------
 // Charging in the status bar: a bolt to the right of the battery, the battery
-// itself keeps its usual colour. The bolt is the iOS 13 "Black_lightning" image
+// itself keeps its usual colour. iOS 17 draws the status bar with the STUI classes
+// of SystemStatusUI, not with the older ones of UIKit. The bolt is the iOS 13 "Black_lightning" image
 // that OldWallpaper15 takes from the firmware; without it the system one stays.
 
-@interface _UIStatusBarDisplayItemPlacement : NSObject
+@interface STUIStatusBarDisplayItemPlacement : NSObject
 + (id)placementWithIdentifier:(id)identifier priority:(NSInteger)priority;
 - (id)identifier;
 - (NSInteger)priority;
 @end
 
-@interface _UIStatusBarBatteryView : UIView
+@interface _UIBatteryView : UIView
 - (NSInteger)chargingState;
 - (BOOL)saverModeActive;
 - (BOOL)isLowBattery;
@@ -1984,28 +2357,35 @@ static void CCAirplane(UIView *button) {
 - (void)_updateBatteryFillColor;
 @end
 
-@interface _UIStatusBarBatteryItem : NSObject
+@interface STUIStatusBarBatteryItem : NSObject
 + (id)iconDisplayIdentifier;
 + (id)staticIconDisplayIdentifier;
 + (id)chargingDisplayIdentifier;
 + (id)percentDisplayIdentifier;
-- (_UIStatusBarBatteryView *)batteryView;
-- (_UIStatusBarBatteryView *)staticBatteryView;
+- (_UIBatteryView *)batteryView;
+- (_UIBatteryView *)staticBatteryView;
 - (UIImageView *)chargingView;
 @end
 
 static char CCPlainBatteryKey;
 
+static void CCPlainBattery(_UIBatteryView *battery) {
+    if (!battery) return;
+    objc_setAssociatedObject(battery, &CCPlainBatteryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [battery setShowsInlineChargingIndicator:NO];
+    if ([battery respondsToSelector:@selector(_updateBatteryFillColor)]) [battery _updateBatteryFillColor];
+}
+
 // Adds the system's own bolt item next to the battery, on its outer side.
 static NSArray *CCWithBolt(NSArray *placements) {
-    Class item = NSClassFromString(@"_UIStatusBarBatteryItem");
-    Class placement = NSClassFromString(@"_UIStatusBarDisplayItemPlacement");
+    Class item = NSClassFromString(@"STUIStatusBarBatteryItem");
+    Class placement = NSClassFromString(@"STUIStatusBarDisplayItemPlacement");
     if (!item || !placement) return placements;
     id icon = [item iconDisplayIdentifier], fixed = [item staticIconDisplayIdentifier];
     id charging = [item chargingDisplayIdentifier], percent = [item percentDisplayIdentifier];
     NSUInteger battery = NSNotFound, number = NSNotFound;
     for (NSUInteger i = 0; i < placements.count; i++) {
-        id name = [(_UIStatusBarDisplayItemPlacement *)placements[i] identifier];
+        id name = [(STUIStatusBarDisplayItemPlacement *)placements[i] identifier];
         if ([name isEqual:charging]) return placements;
         if (battery == NSNotFound && ([name isEqual:fixed] || [name isEqual:icon])) battery = i;
         if ([name isEqual:percent]) number = i;
@@ -2013,7 +2393,7 @@ static NSArray *CCWithBolt(NSArray *placements) {
     if (battery == NSNotFound) return placements;
     // The percentage is always on the inner side, so it tells which way the list runs.
     BOOL outerFirst = number == NSNotFound || number > battery;
-    NSInteger priority = [(_UIStatusBarDisplayItemPlacement *)placements[battery] priority];
+    NSInteger priority = [(STUIStatusBarDisplayItemPlacement *)placements[battery] priority];
     NSMutableArray *result = [placements mutableCopy];
     [result insertObject:[placement placementWithIdentifier:charging priority:priority]
                  atIndex:outerFirst ? battery : battery + 1];
@@ -2029,13 +2409,23 @@ static UIImage *CCBoltImage(void) {
 }
 
 %group Battery
-%hook _UIStatusBarVisualProvider_LegacyPhone
+%hook STUIStatusBarVisualProvider_LegacyPhone
 - (id)orderedDisplayItemPlacementsInRegionWithIdentifier:(id)region {
     return CCWithBolt(%orig);
 }
 %end
 
-%hook _UIStatusBarBatteryItem
+%hook STUIStatusBarBatteryItem
+- (id)_create_batteryView {
+    id view = %orig;
+    CCPlainBattery(view);
+    return view;
+}
+- (id)_create_staticBatteryView {
+    id view = %orig;
+    CCPlainBattery(view);
+    return view;
+}
 - (id)applyUpdate:(id)update toDisplayItem:(id)displayItem {
     id result = %orig;
     id name = [displayItem valueForKey:@"identifier"];
@@ -2047,25 +2437,25 @@ static UIImage *CCBoltImage(void) {
         [displayItem setValue:@(state != 0) forKey:@"enabled"];
         return result;
     }
-    _UIStatusBarBatteryView *battery = nil;
+    _UIBatteryView *battery = nil;
     if ([name isEqual:[item staticIconDisplayIdentifier]]) battery = [self staticBatteryView];
     else if ([name isEqual:[item iconDisplayIdentifier]]) battery = [self batteryView];
-    if (battery) {
-        objc_setAssociatedObject(battery, &CCPlainBatteryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [battery setShowsInlineChargingIndicator:NO];
-        if ([battery respondsToSelector:@selector(_updateBatteryFillColor)]) [battery _updateBatteryFillColor];
-    }
+    if (battery) CCPlainBattery(battery);
     return result;
 }
 %end
 
-// Low Power Mode stays yellow and a low battery stays red; only the green goes.
-%hook _UIStatusBarBatteryView
+// Both battery views of the status bar inherit these from UIKit. Low Power Mode stays
+// yellow and a low battery stays red; only the green and the bolt inside go.
+%hook _UIBatteryView
 - (UIColor *)_batteryFillColor {
     UIColor *colour = %orig;
     if (!objc_getAssociatedObject(self, &CCPlainBatteryKey)) return colour;
     if (![self chargingState] || [self saverModeActive] || [self isLowBattery]) return colour;
     return [self fillColor] ?: colour;
+}
+- (void)setShowsInlineChargingIndicator:(BOOL)shows {
+    %orig(objc_getAssociatedObject(self, &CCPlainBatteryKey) ? NO : shows);
 }
 %end
 %end
@@ -2084,6 +2474,11 @@ static UIImage *CCBoltImage(void) {
         %init(Grid);
         %init(Modules);
         %init(Camera);
+        dlopen("/System/Library/ControlCenter/Bundles/FlashlightModule.bundle/FlashlightModule", RTLD_NOW);
+        if (NSClassFromString(@"CCUIFlashlightBackgroundViewController")) {
+            %init(Torch);
+        }
+        dlopen("/System/Library/PrivateFrameworks/SystemStatusUI.framework/SystemStatusUI", RTLD_NOW);
         %init(Battery);
         [[NSNotificationCenter defaultCenter]
             addObserverForName:@"kMRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification"
