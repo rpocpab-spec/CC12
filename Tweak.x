@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <dlfcn.h>
 
 // ---------------------------------------------------------------- Interfaces
@@ -66,9 +67,21 @@ typedef struct { CCPoint origin; CCSize size; } CCRect;
 - (void)setGlyphPackageDescription:(id)description;
 - (id)glyphPackageDescription;
 @end
-@interface MRUMirroringViewController : CCUIButtonModuleViewController
+@interface CCUIButtonModuleView : UIControl
 @end
 @interface FCUIActivityControl : UIControl
+- (id)defaultAction;
+@end
+@interface CCUIContentModuleContainerViewController : UIViewController
+- (NSString *)moduleIdentifier;
+- (UIViewController *)contentViewController;
+- (UIView *)moduleContentView;
+- (bool)isExpanded;
+- (UIGestureRecognizer *)tapRecognizer;
+- (UIGestureRecognizer *)expandModuleOnTouchTapRecognizer;
+@end
+@interface UIImage (CC12Private)
++ (UIImage *)_applicationIconImageForBundleIdentifier:(NSString *)identifier format:(int)format scale:(CGFloat)scale;
 @end
 
 // ---------------------------------------------------------------- No stretching
@@ -219,15 +232,15 @@ static void CCDump(UIView *view, NSString *name) {
 
 // ---------------------------------------------------------------- Player overlay (expanded, iOS 12)
 
-// Expanded player metrics in points, read from MediaControls in iOS 12.4.1
-// (iPhone 8, same 375x667 screen as the SE 2020).
-static const CGFloat CCInset = 24.0;        // content inset of the player
-static const CGFloat CCArtworkRadius = 4.0; // continuous corner radius of the cover
-static const CGFloat CCTextGap = 12.0;      // cover to title
-static const CGFloat CCVolumeHeight = 64.0; // volume area at the bottom
+// Expanded player of iOS 12 on a 375x667 screen, in points, measured from an
+// iPhone 8 screenshot. The card is CCCardWidth x CCCardHeight.
+static const CGFloat CCCardWidth = 313.0;
+static const CGFloat CCCardHeight = 333.0;
+static const CGRect CCCover = {{22.0, 22.0}, {54.0, 54.0}};
 
-static CGFloat CCTextX(CGFloat width) {
-    return CCInset + width * 0.209 + CCTextGap;
+static CGRect CCCardRect(CGSize card, CGFloat x, CGFloat y, CGFloat width, CGFloat height) {
+    CGFloat sx = card.width / CCCardWidth, sy = card.height / CCCardHeight;
+    return CGRectMake(x * sx, y * sy, width * sx, height * sy);
 }
 
 @interface CC12Overlay : UIView
@@ -240,6 +253,8 @@ static CGFloat CCTextX(CGFloat width) {
 @property (nonatomic, strong) UISlider *volume;
 @property (nonatomic, strong) UIImageView *low;
 @property (nonatomic, strong) UIImageView *high;
+@property (nonatomic, strong) UIView *tile;
+@property (nonatomic, strong) UIImageView *appIcon;
 @end
 
 static MRUNowPlayingViewController *CCPlayerController(UIView *view) {
@@ -286,7 +301,19 @@ static bool CCIsIdle(UIView *player) {
         icon.tintColor = [UIColor colorWithWhite:1.0 alpha:0.6];
         icon.contentMode = UIViewContentModeCenter;
     }
-    for (UIView *v in @[_separator, _progressLine, _routeLabel, _titleLabel, _airPlay, _volume, _low, _high]) {
+    // Idle cover: the Music icon installed on the device on a light tile.
+    _tile = [UIView new];
+    _tile.backgroundColor = dim;
+    _tile.userInteractionEnabled = NO;
+    _tile.layer.cornerRadius = 14;
+    _tile.layer.cornerCurve = kCACornerCurveContinuous;
+    _appIcon = [UIImageView new];
+    if ([UIImage respondsToSelector:@selector(_applicationIconImageForBundleIdentifier:format:scale:)]) {
+        _appIcon.image = [UIImage _applicationIconImageForBundleIdentifier:@"com.apple.Music" format:2
+                                                                     scale:[UIScreen mainScreen].scale];
+    }
+    [_tile addSubview:_appIcon];
+    for (UIView *v in @[_separator, _progressLine, _tile, _routeLabel, _titleLabel, _airPlay, _volume, _low, _high]) {
         [self addSubview:v];
     }
     return self;
@@ -312,21 +339,25 @@ static bool CCIsIdle(UIView *player) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
-    self.separator.frame = CGRectMake(0, h * 0.286, w, 0.5);
-    self.progressLine.frame = CGRectMake(w * 0.096, h * 0.357 - 1.5, w * 0.82, 3);
-    self.routeLabel.font = [UIFont systemFontOfSize:w * 0.042];
-    self.titleLabel.font = [UIFont boldSystemFontOfSize:w * 0.058];
-    self.routeLabel.frame = CGRectMake(CCTextX(w), h * 0.117 - w * 0.03, w * 0.43, w * 0.06);
-    self.titleLabel.frame = CGRectMake(CCTextX(w), h * 0.169 - w * 0.04, w * 0.43, w * 0.08);
+    CGSize card = self.bounds.size;
+    CGFloat w = card.width, k = w / CCCardWidth;
+    self.separator.frame = CCCardRect(card, 0, 98, CCCardWidth, 0.5);
+    self.progressLine.frame = CCCardRect(card, 25, 121, 267, 3);
+    self.tile.frame = CCCardRect(card, CCCover.origin.x, CCCover.origin.y, CCCover.size.width, CCCover.size.height);
+    self.appIcon.frame = CGRectInset(self.tile.bounds, 14 * k, 14 * k);
+    self.routeLabel.font = [UIFont systemFontOfSize:11 * k weight:UIFontWeightMedium];
+    self.titleLabel.font = [UIFont boldSystemFontOfSize:15.5 * k];
+    self.routeLabel.frame = CCCardRect(card, 87.5, 32, 150, 16);
+    self.titleLabel.frame = CCCardRect(card, 87.5, 47, 150, 22);
 
-    CGFloat d = w * 0.124;
-    self.airPlay.frame = CGRectMake(w * 0.875 - d / 2, h * 0.142 - d / 2, d, d);
+    CGFloat d = 34 * k;
+    CGRect circle = CCCardRect(card, 274.5, 48.5, 0, 0);
+    self.airPlay.frame = CGRectMake(circle.origin.x - d / 2, circle.origin.y - d / 2, d, d);
     self.airPlay.layer.cornerRadius = d / 2;
-    UIImageSymbolConfiguration *air = [UIImageSymbolConfiguration configurationWithPointSize:d * 0.46 weight:UIImageSymbolWeightMedium];
+    UIImageSymbolConfiguration *air = [UIImageSymbolConfiguration configurationWithPointSize:d * 0.5 weight:UIImageSymbolWeightMedium];
     [self.airPlay setImage:[UIImage systemImageNamed:@"airplayaudio" withConfiguration:air] forState:UIControlStateNormal];
 
-    CGFloat knob = round(w * 0.051 * 1.25);
+    CGFloat knob = round(25 * k);
     static CGFloat thumbSize;
     static UIImage *thumb;
     if (!thumb || thumbSize != knob) {
@@ -339,13 +370,13 @@ static bool CCIsIdle(UIView *player) {
     }
     [self.volume setThumbImage:thumb forState:UIControlStateNormal];
     [self.volume setThumbImage:thumb forState:UIControlStateHighlighted];
-    self.volume.frame = CGRectMake(w * 0.227, h - CCVolumeHeight / 2 - 18, w * 0.532, 36);
+    self.volume.frame = CCCardRect(card, 40, 286, 226, 36);
 
-    UIImageSymbolConfiguration *small = [UIImageSymbolConfiguration configurationWithPointSize:w * 0.042];
+    UIImageSymbolConfiguration *small = [UIImageSymbolConfiguration configurationWithPointSize:11 * k];
     self.low.image = [UIImage systemImageNamed:@"speaker.fill" withConfiguration:small];
-    self.high.image = [UIImage systemImageNamed:@"speaker.wave.3.fill" withConfiguration:small];
-    self.low.frame = CGRectMake(w * 0.131 - 20, h - CCVolumeHeight / 2 - 15, 40, 30);
-    self.high.frame = CGRectMake(w * 0.869 - 20, h - CCVolumeHeight / 2 - 15, 40, 30);
+    self.high.image = [UIImage systemImageNamed:@"speaker.wave.2.fill" withConfiguration:small];
+    self.low.frame = CCCardRect(card, 5, 289, 40, 30);
+    self.high.frame = CCCardRect(card, 264, 289, 40, 30);
 }
 
 @end
@@ -454,10 +485,12 @@ static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
     overlay.routeLabel.hidden = !idle;
     overlay.titleLabel.hidden = !idle;
 
+    CGSize card = CGSizeMake(w, h);
+    overlay.tile.hidden = !idle;
     UIView *artwork = [player artworkView];
-    CCMask(artwork, false);
-    CCPlace(artwork, CGRectMake(CCInset, CCInset, w * 0.209, w * 0.209), player);
-    CCRound(artwork, CCArtworkRadius);
+    CCMask(artwork, idle);
+    CCPlace(artwork, CCCardRect(card, CCCover.origin.x, CCCover.origin.y, CCCover.size.width, CCCover.size.height), player);
+    CCRound(artwork, 4);
 
     MRUNowPlayingHeaderView *header = [player headerView];
     CCMask([header routingButton], true);
@@ -465,7 +498,7 @@ static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
     if ([root respondsToSelector:@selector(routingButton)]) CCMask([(MRUControlCenterView *)root routingButton], true);
     UIView *labels = [header labelView];
     CCMask(labels, idle);
-    CGRect text = CGRectMake(CCTextX(w), CCInset, w * 0.43, h * 0.159);
+    CGRect text = CCCardRect(card, 87.5, 22, 155, 54);
     CCPlace(header, text, player);
     CCPlace(labels, text, player);
 
@@ -474,21 +507,21 @@ static void CCExpanded(MRUNowPlayingView *player, UIView *root) {
     CCMask(time, idle);
     overlay.progressLine.hidden = !(idle || noTime);
     if (time && !idle) {
-        CCPlace(time, CGRectMake(w * 0.096, h * 0.33, w * 0.82, h * 0.13), player);
+        CCPlace(time, CCCardRect(card, 25, 111, 267, 44), player);
         [time layoutIfNeeded];
         UIView *slider = [time slider];
         if (slider.superview) {
             CGFloat y = [player convertPoint:slider.center fromView:slider.superview].y;
             CGFloat now = [player convertPoint:time.center fromView:time.superview].y;
-            CCSetCenterY(time, player, now + h * 0.357 - y);
+            CCSetCenterY(time, player, now + CCCardRect(card, 0, 122.5, 0, 0).origin.y - y);
         }
     }
 
     MRUNowPlayingTransportControlsView *transport = [player transportControlsView];
     CCMask(transport, false);
-    CCPlace(transport, CGRectMake(0, h * 0.629 - h * 0.08, w, h * 0.16), player);
+    CCPlace(transport, CCCardRect(card, 0, 187, CCCardWidth, 54), player);
     [transport layoutIfNeeded];
-    CCTransport(transport, player, 0.253, 0.746, 1.15, 1.1);
+    CCTransport(transport, player, 0.197, 0.804, 1.07, 0.94);
 
     MRUNowPlayingVolumeControlsView *volume = [player volumeControlsView];
     CCMask(volume, true);
@@ -542,6 +575,13 @@ static void CCRefresh(UIView *view) {
 
 %group Player
 %hook MRUControlCenterViewController
+// The iOS 12 card is much shorter than the iOS 17 one.
+- (double)preferredExpandedContentHeight {
+    return CCCardHeight;
+}
+- (double)preferredExpandedContentWidth {
+    return CCCardWidth;
+}
 - (void)viewWillAppear:(BOOL)animated {
     %orig;
     CCRefresh(self.view);
@@ -649,103 +689,242 @@ static UIView *CCModuleView(id controller, NSString *identifier) {
 %end
 %end
 
-// The Focus module is now a small square: moon only, in the middle.
-static void CCFocus(UIControl *control) {
-    if (!CCAncestor(control, @"CCUIContentModuleContentContainerView")) return;
-    CGSize s = control.bounds.size;
-    bool square = s.width > 40 && s.width < 100 && fabs(s.width - s.height) < 12;
-    for (NSString *name in @[@"_activityTitleLabel", @"_detailLabel", @"_optionsButton"]) {
-        CCMask(CCIvar(control, name.UTF8String), square);
+// ---------------------------------------------------------------- Focus and Screen Mirroring tiles
+
+static CCUIContentModuleContainerViewController *CCModuleOf(UIView *view) {
+    Class cls = NSClassFromString(@"CCUIContentModuleContainerViewController");
+    for (UIResponder *r = view; r; r = r.nextResponder) {
+        if ([r isKindOfClass:cls]) return (CCUIContentModuleContainerViewController *)r;
     }
-    if (!square) return;
-    for (NSString *name in @[@"_activityIconImageView", @"_activityIconPackageView"]) {
-        UIView *icon = CCIvar(control, name.UTF8String);
-        if (!icon.superview) continue;
-        CGPoint middle = CGPointMake(CGRectGetMidX(control.bounds), CGRectGetMidY(control.bounds));
-        CGPoint p = [icon.superview convertPoint:middle fromView:control];
-        if (fabs(p.x - icon.center.x) > 0.5 || fabs(p.y - icon.center.y) > 0.5) icon.center = p;
-    }
+    return nil;
 }
 
-%group Focus
-%hook FCUIActivityControl
+// The iOS 12 button: a plain moon, white tile with a coloured moon when on.
+@interface CC12FocusTile : UIControl
+@property (nonatomic, weak) FCUIActivityControl *activity;
+@property (nonatomic, strong) UIImageView *moon;
+@property (nonatomic, strong) NSNumber *active;
+@end
+
+@implementation CC12FocusTile
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.layer.cornerRadius = 19;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    UIImageSymbolConfiguration *size = [UIImageSymbolConfiguration configurationWithPointSize:28 weight:UIImageSymbolWeightRegular];
+    _moon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"moon.fill" withConfiguration:size]];
+    _moon.tintColor = [UIColor whiteColor];
+    _moon.contentMode = UIViewContentModeCenter;
+    [self addSubview:_moon];
+    [self addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+    return self;
+}
+
 - (void)layoutSubviews {
-    %orig;
-    CCFocus(self);
-    __weak UIControl *weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIControl *strongSelf = weakSelf;
-        if (strongSelf) CCFocus(strongSelf);
-    });
+    [super layoutSubviews];
+    self.moon.bounds = self.bounds;
+    self.moon.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
 }
-%end
-%end
 
-// The Screen Mirroring module is now wide: glyph on the left, two-line caption.
-static void CCMirror(MRUMirroringViewController *controller) {
-    static char key;
-    if (!controller.isViewLoaded) return;
-    UIView *view = controller.view;
-    UIView *button = [controller buttonView];
-    CGSize s = view.bounds.size;
-    bool wide = ![controller isExpanded] && s.height > 40 && s.height < 100 && s.width > s.height * 1.6;
-    UILabel *label = objc_getAssociatedObject(controller, &key);
-    CGFloat dx = wide ? s.height / 2 - s.width / 2 : 0;
-    bool changed = wide || label != nil;
-    if (changed) {
-        for (NSString *name in @[@"_glyphImageView", @"_glyphPackageView"]) {
-            UIView *glyph = CCIvar(button, name.UTF8String);
-            CGAffineTransform t = glyph.transform;
-            if (glyph && fabs(t.tx - dx) > 0.5) {
-                t.tx = dx;
-                glyph.transform = t;
-            }
-        }
-    }
-    if (!wide) {
-        label.hidden = YES;
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    [UIView animateWithDuration:0.15 animations:^{
+        self.alpha = highlighted ? 0.7 : 1.0;
+    }];
+}
+
+- (void)show:(bool)on {
+    if (self.active && self.active.boolValue == on) return;
+    bool animate = self.active != nil;
+    self.active = @(on);
+    void (^colors)(void) = ^{
+        self.backgroundColor = on ? [UIColor colorWithWhite:1.0 alpha:0.95] : [UIColor clearColor];
+        self.moon.tintColor = on ? [UIColor colorWithRed:0.39 green:0.35 blue:0.85 alpha:1.0] : [UIColor whiteColor];
+    };
+    if (!animate) {
+        colors();
         return;
     }
-    if (!label) {
-        label = [UILabel new];
-        label.numberOfLines = 2;
-        label.textColor = [UIColor whiteColor];
-        label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-        label.adjustsFontSizeToFitWidth = YES;
-        label.minimumScaleFactor = 0.7;
-        label.userInteractionEnabled = NO;
-        objc_setAssociatedObject(controller, &key, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    NSString *title = controller.title.length ? controller.title : (CCRussian() ? @"Повтор экрана" : @"Screen Mirroring");
-    NSRange space = [title rangeOfString:@" "];
-    if (space.location != NSNotFound) title = [title stringByReplacingCharactersInRange:space withString:@"\n"];
-    label.text = title;
-    label.hidden = NO;
-    if (label.superview != view) [view addSubview:label];
-    CGFloat x = s.height * 0.88;
-    label.frame = CGRectMake(x, 0, s.width - x - 6, s.height);
+    [UIView transitionWithView:self duration:0.3 options:UIViewAnimationOptionTransitionCrossDissolve |
+        UIViewAnimationOptionAllowUserInteraction animations:colors completion:nil];
+    // The moon swings in and settles.
+    self.moon.transform = CGAffineTransformScale(CGAffineTransformMakeRotation(on ? -M_PI / 4 : M_PI / 6), 0.6, 0.6);
+    [UIView animateWithDuration:0.65 delay:0 usingSpringWithDamping:0.5 initialSpringVelocity:0.4
+                        options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        self.moon.transform = CGAffineTransformIdentity;
+    } completion:nil];
 }
 
-%group Mirroring
-%hook MRUMirroringViewController
-- (void)viewDidLayoutSubviews {
-    %orig;
-    CCMirror(self);
+- (void)tapped {
+    FCUIActivityControl *activity = self.activity;
+    id action = [activity respondsToSelector:@selector(defaultAction)] ? [activity defaultAction] : nil;
+    SEL perform = NSSelectorFromString(@"performWithSender:target:");
+    if ([action respondsToSelector:perform]) {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(action, perform, activity, nil);
+    } else {
+        [activity sendActionsForControlEvents:UIControlEventTouchUpInside];
+    }
+    __weak CC12FocusTile *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        CC12FocusTile *tile = weakSelf;
+        if (tile.activity) [tile show:tile.activity.selected];
+    });
 }
-- (void)willTransitionToExpandedContentMode:(bool)expanded {
-    %orig;
-    if (expanded) {
-        UIView *button = [self buttonView];
-        for (NSString *name in @[@"_glyphImageView", @"_glyphPackageView"]) {
-            UIView *glyph = CCIvar(button, name.UTF8String);
+
+@end
+
+static void CCFocus(CCUIContentModuleContainerViewController *module) {
+    static char key;
+    UIView *host = [module moduleContentView];
+    UIView *content = [module contentViewController].view;
+    if (!host || !content) return;
+    __block FCUIActivityControl *activity = nil;
+    Class cls = NSClassFromString(@"FCUIActivityControl");
+    CCWalk(content, ^(UIView *view) {
+        if (!activity && [view isKindOfClass:cls]) activity = (FCUIActivityControl *)view;
+    });
+    CGSize s = host.bounds.size;
+    bool small = ![module isExpanded] && activity && s.width > 40 && s.width < 100 && s.height < 100;
+    CC12FocusTile *tile = objc_getAssociatedObject(module, &key);
+    if (small && !tile) {
+        tile = [[CC12FocusTile alloc] initWithFrame:host.bounds];
+        objc_setAssociatedObject(module, &key, tile, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!tile) return;
+    CCMask(content, small);
+    // A tap must switch Focus, not open the list; holding still opens it.
+    [module tapRecognizer].enabled = !small;
+    [module expandModuleOnTouchTapRecognizer].enabled = !small;
+    tile.hidden = !small;
+    if (!small) return;
+    tile.activity = activity;
+    if (tile.superview != host) [host addSubview:tile];
+    else if (host.subviews.lastObject != tile) [host bringSubviewToFront:tile];
+    if (!CGRectEqualToRect(tile.frame, host.bounds)) tile.frame = host.bounds;
+    [tile show:activity.selected];
+    CCDump(host, @"focus");
+}
+
+// The wide tile: glyph on the left, two-line caption beside it.
+static void CCMirror(CCUIContentModuleContainerViewController *module) {
+    static char labelKey, glyphKey;
+    UIView *host = [module moduleContentView];
+    UIView *content = [module contentViewController].view;
+    if (!host || !content) return;
+    CGSize s = host.bounds.size;
+    bool wide = ![module isExpanded] && s.height > 40 && s.height < 100 && s.width > s.height * 1.6;
+    UILabel *label = objc_getAssociatedObject(module, &labelKey);
+
+    NSHashTable *moved = objc_getAssociatedObject(module, &glyphKey);
+    if (!moved) {
+        moved = [NSHashTable weakObjectsHashTable];
+        objc_setAssociatedObject(module, &glyphKey, moved, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    __block bool selected = false;
+    NSMutableArray<UIView *> *glyphs = [NSMutableArray array];
+    Class buttonClass = NSClassFromString(@"CCUIButtonModuleView");
+    CCWalk(content, ^(UIView *view) {
+        if ([view isKindOfClass:buttonClass] && ((UIControl *)view).selected) selected = true;
+        NSString *name = NSStringFromClass([view class]);
+        if (![name containsString:@"CAPackageView"] && ![view isKindOfClass:[UIImageView class]]) return;
+        if (view.bounds.size.width > 100) return;
+        for (UIView *outer in glyphs) {
+            if ([view isDescendantOfView:outer]) return;
+        }
+        [glyphs addObject:view];
+    });
+
+    if (!wide) {
+        for (UIView *glyph in moved.allObjects) {
             CGAffineTransform t = glyph.transform;
             t.tx = 0;
             glyph.transform = t;
         }
-        for (UIView *child in self.view.subviews) {
-            if ([child isKindOfClass:[UILabel class]] && ((UILabel *)child).numberOfLines == 2) child.hidden = YES;
-        }
+        [moved removeAllObjects];
+        label.hidden = YES;
+        return;
     }
+    CGFloat dx = s.width * 0.24 - s.width / 2;
+    for (UIView *glyph in glyphs) {
+        CGAffineTransform t = glyph.transform;
+        if (fabs(t.tx - dx) > 0.5) {
+            t.tx = dx;
+            glyph.transform = t;
+        }
+        [moved addObject:glyph];
+    }
+    if (!label) {
+        label = [UILabel new];
+        label.numberOfLines = 2;
+        label.font = [UIFont systemFontOfSize:13];
+        label.adjustsFontSizeToFitWidth = YES;
+        label.minimumScaleFactor = 0.7;
+        label.userInteractionEnabled = NO;
+        label.text = CCRussian() ? @"Повтор\nэкрана" : @"Screen\nMirroring";
+        objc_setAssociatedObject(module, &labelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    label.textColor = selected ? [UIColor blackColor] : [UIColor whiteColor];
+    label.hidden = NO;
+    if (label.superview != host) [host addSubview:label];
+    else if (host.subviews.lastObject != label) [host bringSubviewToFront:label];
+    CGFloat x = s.width * 0.45;
+    CGRect frame = CGRectMake(x, 0, s.width - x - 6, s.height);
+    if (!CGRectEqualToRect(label.frame, frame)) label.frame = frame;
+    CCDump(host, @"mirroring");
+}
+
+static void CCModuleApply(CCUIContentModuleContainerViewController *module) {
+    NSString *identifier = [module moduleIdentifier];
+    if ([identifier isEqualToString:CCFocusID]) CCFocus(module);
+    else if ([identifier isEqualToString:CCMirrorID]) CCMirror(module);
+}
+
+static void CCModuleRefresh(CCUIContentModuleContainerViewController *module) {
+    static char pendingKey;
+    if (!module.isViewLoaded || objc_getAssociatedObject(module, &pendingKey)) return;
+    objc_setAssociatedObject(module, &pendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak CCUIContentModuleContainerViewController *weakModule = module;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CCUIContentModuleContainerViewController *strongModule = weakModule;
+        if (!strongModule) return;
+        CCModuleApply(strongModule);
+        objc_setAssociatedObject(strongModule, &pendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    });
+}
+
+%group Modules
+%hook CCUIContentModuleContainerViewController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    CCModuleRefresh(self);
+}
+- (void)setExpanded:(bool)expanded {
+    %orig;
+    if (self.isViewLoaded) CCModuleApply(self);
+    CCModuleRefresh(self);
+}
+%end
+
+%hook CCUIButtonModuleView
+- (void)layoutSubviews {
+    %orig;
+    CCModuleRefresh(CCModuleOf(self));
+}
+- (void)setSelected:(BOOL)selected {
+    %orig;
+    CCModuleRefresh(CCModuleOf(self));
+}
+%end
+
+%hook FCUIActivityControl
+- (void)layoutSubviews {
+    %orig;
+    CCModuleRefresh(CCModuleOf(self));
+}
+- (void)setSelected:(BOOL)selected {
+    %orig;
+    CCModuleRefresh(CCModuleOf(self));
 }
 %end
 %end
@@ -819,8 +998,7 @@ static bool CCIsCamera(UIViewController *controller) {
         %init(Sliders);
         %init(Player);
         %init(Grid);
-        %init(Focus);
-        %init(Mirroring);
+        %init(Modules);
         %init(Camera);
     } else {
         %init(Fluid);
