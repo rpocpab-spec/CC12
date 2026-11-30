@@ -2841,14 +2841,14 @@ static UIImage *CCBoltImage(void) {
 }
 %end
 
-// Both battery views of the status bar inherit these from UIKit. Low Power Mode stays
-// yellow and a low battery stays red; only the green and the bolt inside go.
+// Both battery views of the status bar inherit these from UIKit. While charging the
+// battery is green, Low Power Mode stays yellow; only the bolt inside goes.
 %hook _UIBatteryView
 - (UIColor *)_batteryFillColor {
     UIColor *colour = %orig;
     if (!objc_getAssociatedObject(self, &CCPlainBatteryKey)) return colour;
-    if (![self chargingState] || [self saverModeActive] || [self isLowBattery]) return colour;
-    return [self fillColor] ?: colour;
+    if (![self chargingState] || [self saverModeActive]) return colour;
+    return [UIColor systemGreenColor];
 }
 - (void)setShowsInlineChargingIndicator:(BOOL)shows {
     %orig(objc_getAssociatedObject(self, &CCPlainBatteryKey) ? NO : shows);
