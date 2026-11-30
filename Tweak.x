@@ -1129,42 +1129,38 @@ static UIImage *CCCameraImage(void) {
     return image;
 }
 
-// Traced from the iOS 12 screenshot (13.2 x 34.4 pt).
+// Traced pixel by pixel from the iOS 12 screenshot (13 x 34 pt).
 static UIImage *CCDrawFlashlight(bool on) {
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(13.2, 34.4)];
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(13, 34)];
     UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
         CGContextRef c = context.CGContext;
         [[UIColor whiteColor] setFill];
         UIBezierPath *cap = [UIBezierPath bezierPath];
-        [cap moveToPoint:CGPointMake(1.4, 0)];
-        [cap addLineToPoint:CGPointMake(11.8, 0)];
-        [cap addQuadCurveToPoint:CGPointMake(13.2, 1.4) controlPoint:CGPointMake(13.2, 0)];
-        [cap addLineToPoint:CGPointMake(13.2, 2.2)];
-        [cap addLineToPoint:CGPointMake(0, 2.2)];
-        [cap addLineToPoint:CGPointMake(0, 1.4)];
-        [cap addQuadCurveToPoint:CGPointMake(1.4, 0) controlPoint:CGPointMake(0, 0)];
+        [cap moveToPoint:CGPointMake(0, 1)];
+        [cap addCurveToPoint:CGPointMake(1, 0) controlPoint1:CGPointMake(0, 0.45) controlPoint2:CGPointMake(0.45, 0)];
+        [cap addLineToPoint:CGPointMake(12, 0)];
+        [cap addCurveToPoint:CGPointMake(13, 1) controlPoint1:CGPointMake(12.55, 0) controlPoint2:CGPointMake(13, 0.45)];
+        [cap addLineToPoint:CGPointMake(13, 2.1)];
+        [cap addLineToPoint:CGPointMake(0, 2.1)];
+        [cap closePath];
         [cap fill];
         UIBezierPath *body = [UIBezierPath bezierPath];
-        [body moveToPoint:CGPointMake(0, 3.5)];
-        [body addLineToPoint:CGPointMake(13.2, 3.5)];
-        [body addLineToPoint:CGPointMake(13.2, 5.2)];
-        [body addQuadCurveToPoint:CGPointMake(12.85, 6.4) controlPoint:CGPointMake(13.2, 5.8)];
-        [body addLineToPoint:CGPointMake(10.5, 10.5)];
-        [body addQuadCurveToPoint:CGPointMake(10.2, 11.8) controlPoint:CGPointMake(10.2, 11.0)];
-        [body addLineToPoint:CGPointMake(10.2, 32.0)];
-        [body addQuadCurveToPoint:CGPointMake(7.8, 34.4) controlPoint:CGPointMake(10.2, 34.4)];
-        [body addLineToPoint:CGPointMake(5.4, 34.4)];
-        [body addQuadCurveToPoint:CGPointMake(3.0, 32.0) controlPoint:CGPointMake(3.0, 34.4)];
-        [body addLineToPoint:CGPointMake(3.0, 11.8)];
-        [body addQuadCurveToPoint:CGPointMake(2.7, 10.5) controlPoint:CGPointMake(3.0, 11.0)];
-        [body addLineToPoint:CGPointMake(0.35, 6.4)];
-        [body addQuadCurveToPoint:CGPointMake(0, 5.2) controlPoint:CGPointMake(0, 5.8)];
+        [body moveToPoint:CGPointMake(0, 3.4)];
+        [body addLineToPoint:CGPointMake(13, 3.4)];
+        [body addLineToPoint:CGPointMake(13, 4.2)];
+        [body addCurveToPoint:CGPointMake(10, 11.7) controlPoint1:CGPointMake(13, 7.2) controlPoint2:CGPointMake(10, 9)];
+        [body addLineToPoint:CGPointMake(10, 32)];
+        [body addCurveToPoint:CGPointMake(8, 34) controlPoint1:CGPointMake(10, 33.1) controlPoint2:CGPointMake(9.1, 34)];
+        [body addLineToPoint:CGPointMake(5, 34)];
+        [body addCurveToPoint:CGPointMake(3, 32) controlPoint1:CGPointMake(3.9, 34) controlPoint2:CGPointMake(3, 33.1)];
+        [body addLineToPoint:CGPointMake(3, 11.7)];
+        [body addCurveToPoint:CGPointMake(0, 4.2) controlPoint1:CGPointMake(3, 9) controlPoint2:CGPointMake(0, 7.2)];
         [body closePath];
         [body fill];
         CGContextSetBlendMode(c, kCGBlendModeClear);
-        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(4.25, 13.4, 4.7, 7.6) cornerRadius:2.35] fill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(4.1, 13.1, 4.8, 7.8) cornerRadius:2.4] fill];
         CGContextSetBlendMode(c, kCGBlendModeNormal);
-        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(5.1, on ? 14.25 : 17.15, 3.0, 3.0)] fill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(5, on ? 13.95 : 17.05, 3, 3)] fill];
     }];
     return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
