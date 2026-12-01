@@ -1905,6 +1905,21 @@ static NSDate *CCNextHour(NSInteger hour) {
                                                    options:NSCalendarMatchNextTime];
 }
 
+// The background of the iOS 13.4.1 menu is the dark material of the Control Center
+// buttons (CCUIControlCenterMaterialView _darkMaterialView), not a general blur.
+static UIView *CCDarkMaterial(void) {
+    Class maker = NSClassFromString(@"CCUIControlCenterMaterialView");
+    for (NSString *name in @[@"_darkMaterialView", @"controlCenterDarkMaterial"]) {
+        SEL get = NSSelectorFromString(name);
+        if (![maker respondsToSelector:get]) continue;
+        id view = ((id (*)(id, SEL))objc_msgSend)(maker, get);
+        if ([view isKindOfClass:[UIView class]]) return view;
+    }
+    UIView *plain = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark]];
+    plain.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    return plain;
+}
+
 @interface CC13MenuRow : UIControl
 @property (nonatomic, strong) UILabel *label;
 @property (nonatomic, strong) UIImageView *check;
@@ -1953,7 +1968,7 @@ static NSDate *CCNextHour(NSInteger hour) {
 @property (nonatomic, weak) UIView *source;
 @property (nonatomic, weak) UIView *modules;
 @property (nonatomic, weak) FCUIActivityControl *activity;
-@property (nonatomic, strong) UIVisualEffectView *card;
+@property (nonatomic, strong) UIView *card;
 @property (nonatomic, strong) CC12Moon *moon;
 + (void)showFrom:(UIView *)source activity:(FCUIActivityControl *)activity;
 + (void)dismissAnimated:(bool)animated;
@@ -2021,7 +2036,7 @@ static __weak CC13Menu *CCMenuShown;
     CGFloat width = MIN(CCCardWidth, self.bounds.size.width - 32);
     CGFloat height = CCMenuHeader + CCMenuRow * (titles.count + 1);
     CGFloat px = 1.0 / [UIScreen mainScreen].scale;
-    _card = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    _card = [UIView new];
     _card.bounds = CGRectMake(0, 0, width, height);
     _card.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
     _card.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
@@ -2030,7 +2045,12 @@ static __weak CC13Menu *CCMenuShown;
     _card.layer.cornerCurve = kCACornerCurveContinuous;
     _card.clipsToBounds = YES;
     [self addSubview:_card];
-    UIView *content = _card.contentView;
+    UIView *platter = CCDarkMaterial();
+    platter.frame = _card.bounds;
+    platter.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    platter.userInteractionEnabled = NO;
+    [_card addSubview:platter];
+    UIView *content = _card;
 
     UIControl *header = [[UIControl alloc] initWithFrame:CGRectMake(0, 0, width, CCMenuHeader)];
     [header addTarget:self action:@selector(headerTapped) forControlEvents:UIControlEventTouchUpInside];
