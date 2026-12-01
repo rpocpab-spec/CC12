@@ -610,6 +610,60 @@ static UIImage *CCCheckmark(void) {
     return ready;
 }
 
+// The AirPlay button of iOS 13.4.1 is an animated package of its firmware (circle included), taken
+// by OldWallpaper15. While the list is open its state is "playpause", as set by
+// -[MediaControlsRoutingButtonView _updateGlyphState], with the transitions written in the package.
+@interface CC13RouteGlyph : UIView
+- (bool)showList:(bool)list animated:(bool)animated;
+@end
+
+@implementation CC13RouteGlyph {
+    id _package, _states;
+    CALayer *_root;
+    int _shown;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:CGRectMake(0, 0, 36, 36)])) return nil;
+    self.userInteractionEnabled = NO;
+    NSURL *file = [NSURL fileURLWithPath:@"/var/jb/Library/OldWallpaper15/Player/AudioRoutingControl-Dark.ca"];
+    SEL open = NSSelectorFromString(@"packageWithContentsOfURL:type:options:error:");
+    Class packages = NSClassFromString(@"CAPackage"), controllers = NSClassFromString(@"CAStateController");
+    if (![packages respondsToSelector:open] || ![controllers instancesRespondToSelector:NSSelectorFromString(@"initWithLayer:")])
+        return nil;
+    _package = ((id (*)(id, SEL, NSURL *, NSString *, id, NSError **))objc_msgSend)(packages, open, file,
+        @"com.apple.coreanimation-bundle", nil, NULL);
+    _root = [_package valueForKey:@"rootLayer"];
+    if (!_root) return nil;
+    self.layer.geometryFlipped = [[_package valueForKey:@"geometryFlipped"] boolValue];
+    _root.position = CGPointMake(18, 18);
+    [self.layer addSublayer:_root];
+    _states = ((id (*)(id, SEL, CALayer *))objc_msgSend)([controllers alloc], NSSelectorFromString(@"initWithLayer:"), _root);
+    _shown = -1;
+    return self;
+}
+// Answers whether the state could be set.
+- (bool)showList:(bool)list animated:(bool)animated {
+    if (_shown == (int)list) return true;
+    SEL named = NSSelectorFromString(@"stateWithName:");
+    SEL plain = NSSelectorFromString(@"setState:ofLayer:");
+    SEL moving = NSSelectorFromString(@"setState:ofLayer:transitionSpeed:");
+    if (![_root respondsToSelector:named] || ![_states respondsToSelector:plain]) return false;
+    id state = list ? ((id (*)(id, SEL, NSString *))objc_msgSend)(_root, named, @"playpause") : nil;
+    if (list && !state) return false;
+    bool first = _shown < 0;
+    _shown = list;
+    if (animated && !first && [_states respondsToSelector:moving]) {
+        ((void (*)(id, SEL, id, CALayer *, float))objc_msgSend)(_states, moving, state, _root, 1.0f);
+    } else {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        ((void (*)(id, SEL, id, CALayer *))objc_msgSend)(_states, plain, state, _root);
+        [CATransaction commit];
+    }
+    return true;
+}
+@end
+
 @interface CC13RouteCell : UITableViewCell
 @end
 
@@ -767,6 +821,7 @@ static CFTimeInterval CCWantRoutes;
 @property (nonatomic, strong) UILabel *routeLabel;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UIButton *airPlay;
+@property (nonatomic, strong) CC13RouteGlyph *airGlyph;
 @property (nonatomic, strong) UISlider *volume;
 @property (nonatomic, strong) UIImageView *low;
 @property (nonatomic, strong) UIImageView *high;
@@ -800,6 +855,37 @@ static bool CCIsIdle(UIView *player) {
     return !info || [info showPlaceholder] || [info title].length == 0;
 }
 
+// -[MediaControlsParentContainerView layoutSubviews] of iOS 13.4.1: the player and the AirPlay
+// list stand one above the other and move together by the height of the middle part, for 0.25 s on
+// the default curve: the list comes down from under the header, the controls leave under the
+// volume. A moving part is cut to that window by a mask that moves the opposite way.
+static void CCSlide(UIView *view, UIView *host, CGRect window, CGFloat from, CGFloat to) {
+    CALayer *mask = [CALayer layer];
+    mask.backgroundColor = [UIColor blackColor].CGColor;
+    mask.frame = [view convertRect:window fromView:host];
+    mask.frame = CGRectOffset(mask.frame, 0, -to);
+    view.layer.mask = mask;
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{
+        if (view.layer.mask == mask) view.layer.mask = nil;
+        [view.layer removeAnimationForKey:@"cc13.slide"];
+    }];
+    CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"position.y"];
+    move.additive = YES;
+    move.fromValue = @(from);
+    move.toValue = @(to);
+    move.duration = 0.25;
+    move.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    move.fillMode = kCAFillModeForwards;
+    move.removedOnCompletion = NO;
+    [view.layer addAnimation:move forKey:@"cc13.slide"];
+    CABasicAnimation *back = [move copy];
+    back.fromValue = @(to - from);
+    back.toValue = @0;
+    [mask addAnimation:back forKey:@"cc13.slide"];
+    [CATransaction commit];
+}
+
 @implementation CC12Overlay
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -820,6 +906,13 @@ static bool CCIsIdle(UIView *player) {
     _airPlay.tintColor = [UIColor whiteColor];
     _airPlay.backgroundColor = dim;
     [_airPlay addTarget:self action:@selector(routeTapped:) forControlEvents:UIControlEventTouchUpInside];
+    // Without the package the system symbol stays.
+    CC13RouteGlyph *glyph = [CC13RouteGlyph new];
+    if ([glyph showList:false animated:false]) {
+        _airGlyph = glyph;
+        _airPlay.backgroundColor = [UIColor clearColor];
+        [_airPlay addSubview:glyph];
+    }
     _volume = [UISlider new];
     _volume.minimumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.85];
     _volume.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.22];
@@ -875,35 +968,82 @@ static bool CCIsIdle(UIView *player) {
     [self setPicking:!self.picking animated:true];
 }
 
-// As -[MediaControlsParentContainerView _setRoutingPickerVisible:animated:] of iOS 13: the list
-// takes the place of the time and transport controls with a 0.25 s crossfade.
+// The two parts that trade places: the AirPlay list, and everything between header and volume.
+- (NSArray<UIView *> *)slidingParts:(bool)list {
+    NSMutableArray *parts = [NSMutableArray array];
+    if (list) {
+        if (self.routes) [parts addObject:self.routes];
+    } else {
+        [parts addObjectsFromArray:@[self.progressLine, self.seek, self.elapsedLabel, self.remainingLabel]];
+        UIView *time = [self.player timeControlsView], *transport = [self.player transportControlsView];
+        if (time) [parts addObject:time];
+        if (transport) [parts addObject:transport];
+    }
+    return parts;
+}
+
+// -[MRPlatterViewController _setRoutingPickerVisible:animated:] of iOS 13.4.1.
 - (void)setPicking:(bool)picking animated:(bool)animated {
     if (_picking == picking) return;
-    void (^change)(void) = ^{
-        self->_picking = picking;
-        if (picking) {
-            if (!self.routes) {
-                self.routes = [[CC13Routes alloc] initWithFrame:CGRectZero];
-                self.routesLine = [UIView new];
-                self.routesLine.backgroundColor = self.separator.backgroundColor;
-                [self addSubview:self.routes];
-                [self addSubview:self.routesLine];
-                [self setNeedsLayout];
-                [self layoutIfNeeded];
-            }
-            [self.routes start];
-        } else {
-            [self.routes stop];
+    UIView *host = self;
+    CGRect window = CCCardRect(self.bounds.size, 0, 98.5, CCCardWidth, 179);
+    CGFloat height = window.size.height;
+    // The part that leaves is hidden by the change below, so its picture does the leaving.
+    UIView *leaving = nil;
+    if (animated && self.window && height > 0) {
+        leaving = [[UIView alloc] initWithFrame:window];
+        leaving.clipsToBounds = YES;
+        leaving.userInteractionEnabled = NO;
+        for (UIView *part in [self slidingParts:!picking]) {
+            if (part.hidden || part.alpha < 0.01 || !part.window) continue;
+            UIView *picture = [part snapshotViewAfterScreenUpdates:NO];
+            if (!picture) continue;
+            picture.frame = [leaving convertRect:part.bounds fromView:part];
+            [leaving addSubview:picture];
         }
-        self.routes.hidden = self.routesLine.hidden = !picking;
-        if (self.player) CCRefresh(self.player);
-    };
-    UIView *card = self.player ?: (UIView *)self;
-    if (animated) {
-        [UIView transitionWithView:card duration:0.25
-                           options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionAllowUserInteraction
-                        animations:change completion:nil];
-    } else change();
+    }
+    _picking = picking;
+    [self.airGlyph showList:picking animated:animated];
+    if (picking) {
+        if (!self.routes) {
+            self.routes = [[CC13Routes alloc] initWithFrame:CGRectZero];
+            self.routesLine = [UIView new];
+            self.routesLine.backgroundColor = self.separator.backgroundColor;
+            [self addSubview:self.routes];
+            [self addSubview:self.routesLine];
+            [self setNeedsLayout];
+            [self layoutIfNeeded];
+        }
+        [self.routes start];
+    } else {
+        [self.routes stop];
+    }
+    self.routes.hidden = self.routesLine.hidden = !picking;
+    if (self.player) CCRefresh(self.player);
+    if (!leaving) return;
+    [self addSubview:leaving];
+    // The list lives above the window, the controls below it.
+    CGFloat out = picking ? height : -height;
+    for (UIView *picture in leaving.subviews) {
+        picture.layer.transform = CATransform3DIdentity;
+        CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"position.y"];
+        move.additive = YES;
+        move.fromValue = @0;
+        move.toValue = @(out);
+        move.duration = 0.25;
+        move.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        move.fillMode = kCAFillModeForwards;
+        move.removedOnCompletion = NO;
+        [picture.layer addAnimation:move forKey:@"cc13.slide"];
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [leaving removeFromSuperview];
+    });
+    for (UIView *part in [self slidingParts:picking]) {
+        // A part with a mask of its own is one the card keeps invisible.
+        if (part.hidden || part.layer.mask || !part.window) continue;
+        CCSlide(part, host, window, -out, 0);
+    }
 }
 
 - (void)didMoveToWindow {
@@ -1015,11 +1155,13 @@ static bool CCIsIdle(UIView *player) {
     self.routeLabel.frame = CCCardRect(card, 87.5, 32, 150, 16);
     self.titleLabel.frame = CCCardRect(card, 87.5, 47, 150, 22);
 
-    CGFloat d = 34 * k;
+    // 36 pt is the size of the firmware package.
+    CGFloat d = self.airGlyph ? 36 : 34 * k;
     CGRect circle = CCCardRect(card, 274.5, 48.5, 0, 0);
     self.airPlay.frame = CGRectMake(circle.origin.x - d / 2, circle.origin.y - d / 2, d, d);
     self.airPlay.layer.cornerRadius = d / 2;
-    [self.airPlay setImage:CCScaled(CCAirPlayImage(), k) forState:UIControlStateNormal];
+    if (self.airGlyph) self.airGlyph.center = CGPointMake(d / 2, d / 2);
+    else [self.airPlay setImage:CCScaled(CCAirPlayImage(), k) forState:UIControlStateNormal];
 
     CGFloat knob = round(25 * k);
     static CGFloat thumbSize;
