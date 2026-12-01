@@ -1967,6 +1967,7 @@ static UIView *CCDarkMaterial(void) {
 @interface CC13Menu : UIView
 @property (nonatomic, weak) UIView *source;
 @property (nonatomic, weak) UIView *modules;
+@property (nonatomic, weak) UIView *header;
 @property (nonatomic, weak) FCUIActivityControl *activity;
 @property (nonatomic, strong) UIView *card;
 @property (nonatomic, strong) CC12Moon *moon;
@@ -2006,6 +2007,9 @@ static __weak CC13Menu *CCMenuShown;
     Class collection = NSClassFromString(@"CCUIModuleCollectionViewController");
     for (UIResponder *r = source; r; r = r.nextResponder) {
         if ([r isKindOfClass:collection]) menu.modules = ((UIViewController *)r).view;
+        // The status bar and the chevron leave with the modules, as when a module is expanded.
+        SEL pocket = NSSelectorFromString(@"overlayHeaderView");
+        if ([r respondsToSelector:pocket]) menu.header = ((UIView *(*)(id, SEL))objc_msgSend)(r, pocket);
     }
     [menu build];
     [host addSubview:menu];
@@ -2113,6 +2117,7 @@ static __weak CC13Menu *CCMenuShown;
         self.card.transform = CGAffineTransformIdentity;
         self.card.alpha = 1;
         self.modules.alpha = 0;
+        self.header.alpha = 0;
     } completion:nil];
 }
 
@@ -2120,8 +2125,10 @@ static __weak CC13Menu *CCMenuShown;
     if (CCMenuShown == self) CCMenuShown = nil;
     self.userInteractionEnabled = NO;
     UIView *modules = self.modules;
+    UIView *header = self.header;
     if (!animated) {
         modules.alpha = 1;
+        header.alpha = 1;
         [self removeFromSuperview];
         return;
     }
@@ -2131,6 +2138,7 @@ static __weak CC13Menu *CCMenuShown;
         self.card.transform = back;
         self.card.alpha = 0;
         modules.alpha = 1;
+        header.alpha = 1;
     } completion:^(BOOL finished) {
         [self removeFromSuperview];
     }];
