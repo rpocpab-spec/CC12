@@ -598,6 +598,18 @@ static UIImage *CCRouteIcon(id route) {
     return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
+// The checkmark of iOS 13.4.1 itself, cut from its firmware by OldWallpaper15 (8 pixels to the
+// point). iOS 17 draws its own shape for the same name.
+static UIImage *CCCheckmark(void) {
+    static UIImage *ready;
+    if (ready) return ready;
+    CGImageRef file = [UIImage imageWithContentsOfFile:@"/var/jb/Library/OldWallpaper15/Player/checkmark.png"].CGImage;
+    if (!file) return nil;
+    ready = [[UIImage imageWithCGImage:file scale:8 orientation:UIImageOrientationUp]
+        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    return ready;
+}
+
 @interface CC13RouteCell : UITableViewCell
 @end
 
@@ -615,6 +627,8 @@ static UIImage *CCRouteIcon(id route) {
     } else {
         self.textLabel.frame = CGRectMake(x, 0, width, h);
     }
+    // iOS 13.4.1 moves the checkmark 3 pt from the usual place.
+    self.accessoryView.transform = CGAffineTransformMakeTranslation(-3, 0);
 }
 @end
 
@@ -716,7 +730,11 @@ static UIImage *CCRouteIcon(id route) {
     bool picked = CCRouteFlag(route, @"isPicked");
     if (_chosen && CACurrentMediaTime() - _chosenAt < 4)
         picked = [_chosen isEqualToString:CCRouteText(route, @"routeUID") ?: @""];
-    cell.accessoryType = picked ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    UIImage *mark = CCCheckmark();
+    cell.accessoryView = picked && mark ? [[UIImageView alloc] initWithImage:mark] : nil;
+    cell.accessoryView.tintColor = [UIColor whiteColor];
+    // Without the package that holds the image the system checkmark is better than none.
+    cell.accessoryType = picked && !mark ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
     return cell;
 }
 
