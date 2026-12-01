@@ -2158,7 +2158,7 @@ static __weak CC13Menu *CCMenuShown;
         return;
     }
     [self refreshSource];
-    for (UIView *view in self.card.contentView.subviews) {
+    for (UIView *view in self.card.subviews) {
         if ([view isKindOfClass:[CC13MenuRow class]]) ((CC13MenuRow *)view).check.hidden = YES;
     }
 }
@@ -2180,7 +2180,7 @@ static __weak CC13Menu *CCMenuShown;
     [CCDNDService() invalidateAllActiveModeAssertionsWithError:&error];
     if (!CCDNDTake(lifetime)) return;
     CCDNDChoice = row.tag;
-    for (UIView *view in self.card.contentView.subviews) {
+    for (UIView *view in self.card.subviews) {
         if ([view isKindOfClass:[CC13MenuRow class]]) ((CC13MenuRow *)view).check.hidden = view != row;
     }
     [self refreshSource];
