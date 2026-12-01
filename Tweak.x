@@ -2897,6 +2897,7 @@ static void CCTorchGlyph(UIViewController *controller) {
 - (UIColor *)fillColor;
 - (void)setShowsInlineChargingIndicator:(BOOL)shows;
 - (void)_updateBatteryFillColor;
+- (double)chargePercent;
 @end
 
 @interface STUIStatusBarBatteryItem : NSObject
@@ -2988,13 +2989,20 @@ static UIImage *CCBoltImage(void) {
 %end
 
 // Both battery views of the status bar inherit these from UIKit. While charging the
-// battery is green, Low Power Mode stays yellow; only the bolt inside goes.
+// battery is green, but at 20% and below it stays red; Low Power Mode stays yellow.
+// Only the bolt inside goes.
 %hook _UIBatteryView
 - (UIColor *)_batteryFillColor {
     UIColor *colour = %orig;
     if (!objc_getAssociatedObject(self, &CCPlainBatteryKey)) return colour;
     if (![self chargingState] || [self saverModeActive]) return colour;
+    if ([self chargePercent] <= 0.2001) return [UIColor systemRedColor];
     return [UIColor systemGreenColor];
+}
+- (void)setChargePercent:(double)percent {
+    %orig;
+    if (objc_getAssociatedObject(self, &CCPlainBatteryKey) && [self respondsToSelector:@selector(_updateBatteryFillColor)])
+        [self _updateBatteryFillColor];
 }
 - (void)setShowsInlineChargingIndicator:(BOOL)shows {
     %orig(objc_getAssociatedObject(self, &CCPlainBatteryKey) ? NO : shows);
