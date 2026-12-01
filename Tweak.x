@@ -1961,21 +1961,6 @@ static NSDate *CCNextHour(NSInteger hour) {
 
 static __weak CC13Menu *CCMenuShown;
 
-// The system's press is left waiting for a list that never comes (it was refused and its touch
-// cancelled), so it would not answer a second time until Control Center is opened again. Taking
-// the interaction off its view and putting it back starts it afresh.
-static void CCRearm(UIView *source) {
-    id module = source ? CCModuleOf(source) : nil;
-    SEL get = NSSelectorFromString(@"clickPresentationInteraction");
-    if (![module respondsToSelector:get]) return;
-    id interaction = ((id (*)(id, SEL))objc_msgSend)(module, get);
-    if (![interaction respondsToSelector:@selector(view)]) return;
-    UIView *view = [(id<UIInteraction>)interaction view];
-    if (!view) return;
-    [view removeInteraction:interaction];
-    [view addInteraction:interaction];
-}
-
 @implementation CC13Menu
 
 + (void)showFrom:(UIView *)source activity:(FCUIActivityControl *)activity {
@@ -1987,6 +1972,10 @@ static void CCRearm(UIView *source) {
         for (UIView *view = pressed; view; view = view.superview) {
             for (UIGestureRecognizer *recognizer in [view.gestureRecognizers copy]) {
                 if (!recognizer.enabled) continue;
+                // The system's own press is left alone: it is ended the system's way by the caller.
+                NSString *owner = NSStringFromClass([recognizer.delegate class]);
+                NSString *kind = NSStringFromClass([recognizer class]);
+                if ([owner containsString:@"Click"] || [kind containsString:@"Click"]) continue;
                 recognizer.enabled = NO;
                 recognizer.enabled = YES;
             }
@@ -2110,8 +2099,6 @@ static void CCRearm(UIView *source) {
 - (void)dismiss:(bool)animated {
     if (CCMenuShown == self) CCMenuShown = nil;
     self.userInteractionEnabled = NO;
-    __weak UIView *pressed = self.source;
-    dispatch_async(dispatch_get_main_queue(), ^{ CCRearm(pressed); });
     UIView *modules = self.modules;
     if (!animated) {
         modules.alpha = 1;
@@ -2499,41 +2486,27 @@ static bool CCFocusIsSmall(CCUIContentModuleContainerViewController *module) {
     return s.width > 40 && s.width < 100 && s.height < 100;
 }
 
-// The system swells the pressed tile and expects its own list to take over from there. With that
-// list refused, the tile would stay swollen until Control Center is opened again, so it is
-// brought back by hand.
-static void CCUnswell(CCUIContentModuleContainerViewController *module) {
-    if (!module.isViewLoaded) return;
-    NSMutableArray<UIView *> *views = [NSMutableArray array];
-    for (UIView *view = [module moduleContentView]; view; view = view.superview) {
-        [views addObject:view];
-        if (view == module.view) break;
-    }
-    SEL get = NSSelectorFromString(@"highlightWrapperView");
-    if ([module respondsToSelector:get]) {
-        UIView *wrapper = ((UIView *(*)(id, SEL))objc_msgSend)(module, get);
-        if ([wrapper isKindOfClass:[UIView class]]) {
-            [views addObject:wrapper];
-            [views addObjectsFromArray:wrapper.subviews];
-        }
-    }
-    [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:1 initialSpringVelocity:0
-        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{
-        for (UIView *view in views) {
-            if (!CGAffineTransformIsIdentity(view.transform)) view.transform = CGAffineTransformIdentity;
-            if (!CATransform3DIsIdentity(view.layer.sublayerTransform)) view.layer.sublayerTransform = CATransform3DIdentity;
-        }
-    } completion:nil];
-}
-
-static void CCUnswellSoon(CCUIContentModuleContainerViewController *module) {
+// How iOS 17 itself ends a press it will not turn into a list (read from the firmware,
+// -clickPresentationInteractionShouldPresent:): it tells the collection the interaction is over,
+// cancels the interaction on the next turn of the run loop and answers NO. The tile settles back
+// and the next press starts with the same timing and the same tap of the Taptic Engine.
+static void CCEndPress(CCUIContentModuleContainerViewController *module) {
+    SEL finish = NSSelectorFromString(@"contentModuleContainerViewController:didFinishInteractionWithModule:");
+    id delegate = nil, content = nil;
+    @try {
+        delegate = [module valueForKey:@"delegate"];
+        content = [module valueForKey:@"contentModule"];
+    } @catch (NSException *exception) {}
+    if ([delegate respondsToSelector:finish]) ((void (*)(id, SEL, id, id))objc_msgSend)(delegate, finish, module, content);
     __weak CCUIContentModuleContainerViewController *weakModule = module;
-    for (NSNumber *delay in @[@0.05, @0.6]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            CCUIContentModuleContainerViewController *strongModule = weakModule;
-            if (strongModule && CCFocusIsSmall(strongModule)) CCUnswell(strongModule);
-        });
-    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CCUIContentModuleContainerViewController *strongModule = weakModule;
+        SEL get = NSSelectorFromString(@"clickPresentationInteraction");
+        if (![strongModule respondsToSelector:get]) return;
+        id interaction = ((id (*)(id, SEL))objc_msgSend)(strongModule, get);
+        SEL cancel = NSSelectorFromString(@"cancelInteraction");
+        if ([interaction respondsToSelector:cancel]) ((void (*)(id, SEL))objc_msgSend)(interaction, cancel);
+    });
 }
 
 %group Modules
@@ -2544,14 +2517,10 @@ static void CCUnswellSoon(CCUIContentModuleContainerViewController *module) {
     for (UIView *view in [self moduleContentView].subviews) {
         if (![view isKindOfClass:[CC12FocusTile class]]) continue;
         [CC13Menu showFrom:view activity:((CC12FocusTile *)view).activity];
-        CCUnswellSoon(self);
+        CCEndPress(self);
         return NO;
     }
     return %orig;
-}
-- (void)clickPresentationInteractionEnded:(id)interaction wasCancelled:(BOOL)cancelled {
-    %orig;
-    if (CCFocusIsSmall(self)) CCUnswellSoon(self);
 }
 - (void)expandModule {
     if (CCFocusIsSmall(self)) return;
